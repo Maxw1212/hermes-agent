@@ -616,6 +616,13 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/v1/responses", adapter._handle_responses)
     app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
     app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
+    app.router.add_get("/api/kanban/boards", adapter._handle_kanban_boards)
+    app.router.add_get("/api/kanban/tasks", adapter._handle_kanban_tasks)
+    app.router.add_post("/api/kanban/tasks", adapter._handle_create_kanban_task)
+    app.router.add_get("/api/kanban/tasks/{task_id}", adapter._handle_get_kanban_task)
+    app.router.add_post("/api/kanban/tasks/{task_id}/comments", adapter._handle_add_kanban_comment)
+    app.router.add_post("/api/kanban/tasks/{task_id}/unblock", adapter._handle_unblock_kanban_task)
+    app.router.add_get("/api/kanban/tasks/{task_id}/log", adapter._handle_kanban_task_log)
     return app
 
 
@@ -4073,3 +4080,71 @@ class TestModelRoutesAgentCreation:
         assert adapter._session_model_override_for("chan-1") == {"model": "user/model"}
         assert adapter._session_model_override_for("chan-2") is None
         assert adapter._session_model_override_for(None) is None
+
+# ---------------------------------------------------------------------------
+# /api/kanban first-party dashboard endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestKanbanEndpoints:
+    @pytest.mark.asyncio
+    async def test_kanban_endpoints_require_auth(self, auth_adapter):
+        app = _create_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/api/kanban/tasks")
+            assert resp.status == 401
+
+    @pytest.mark.asyncio
+    async def test_create_get_comment_and_log_kanban_task(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+        adapter = _make_adapter(api_key="sk-secret")
+        headers = {"Authorization": "Bearer sk-secret"}
+        app = _create_app(adapter)
+
+        async with TestClient(TestServer(app)) as cli:
+            create_resp = await cli.post(
+                "/api/kanban/tasks",
+                headers=headers,
+                json={
+                    "title": "Run Jarvis task",
+                    "body": "From Hermes Chat",
+                    "assignee": "default",
+                    "createdBy": "librechat",
+                    "idempotencyKey": "jarvis-task-42",
+                },
+            )
+            assert create_resp.status == 201
+            created = await create_resp.json()
+            assert created["ok"] is True
+            assert created["task"]["title"] == "Run Jarvis task"
+            assert created["task"]["assignee"] == "default"
+            # Hermes Kanban creates unblocked, parentless worker tasks as ready for the dispatcher.
+            assert created["task"]["status"] == "ready"
+            task_id = created["task"]["id"]
+
+            get_resp = await cli.get(f"/api/kanban/tasks/{task_id}", headers=headers)
+            assert get_resp.status == 200
+            fetched = await get_resp.json()
+            assert fetched["task"]["id"] == task_id
+            assert fetched["comments"] == []
+            assert isinstance(fetched["events"], list)
+
+            comment_resp = await cli.post(
+                f"/api/kanban/tasks/{task_id}/comments",
+                headers=headers,
+                json={"body": "Investigating from dashboard", "author": "librechat"},
+            )
+            assert comment_resp.status == 201
+            commented = await comment_resp.json()
+            assert commented["comments"][0]["body"] == "Investigating from dashboard"
+
+            list_resp = await cli.get("/api/kanban/tasks?status=open", headers=headers)
+            assert list_resp.status == 200
+            listed = await list_resp.json()
+            assert any(row["id"] == task_id for row in listed["tasks"])
+
+            log_resp = await cli.get(f"/api/kanban/tasks/{task_id}/log?tailBytes=1", headers=headers)
+            assert log_resp.status == 200
+            log_payload = await log_resp.json()
+            assert log_payload["taskId"] == task_id
+            assert "available" in log_payload

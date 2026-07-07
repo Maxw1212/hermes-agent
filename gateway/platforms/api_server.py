@@ -3551,6 +3551,322 @@ class APIServerAdapter(BasePlatformAdapter):
             )
         return job_id, None
 
+
+    @staticmethod
+    def _kanban_task_payload(task: Any, *, board: Optional[str] = None) -> Dict[str, Any]:
+        """Serialize a hermes_cli.kanban_db.Task for the HTTP control API."""
+        return {
+            "id": getattr(task, "id", None),
+            "title": getattr(task, "title", None),
+            "body": getattr(task, "body", None),
+            "assignee": getattr(task, "assignee", None),
+            "status": getattr(task, "status", None),
+            "priority": getattr(task, "priority", None),
+            "createdBy": getattr(task, "created_by", None),
+            "createdAt": getattr(task, "created_at", None),
+            "startedAt": getattr(task, "started_at", None),
+            "completedAt": getattr(task, "completed_at", None),
+            "workspaceKind": getattr(task, "workspace_kind", None),
+            "workspacePath": getattr(task, "workspace_path", None),
+            "branchName": getattr(task, "branch_name", None),
+            "projectId": getattr(task, "project_id", None),
+            "tenant": getattr(task, "tenant", None),
+            "result": getattr(task, "result", None),
+            "idempotencyKey": getattr(task, "idempotency_key", None),
+            "workerPid": getattr(task, "worker_pid", None),
+            "currentRunId": getattr(task, "current_run_id", None),
+            "lastFailureError": getattr(task, "last_failure_error", None),
+            "lastHeartbeatAt": getattr(task, "last_heartbeat_at", None),
+            "maxRuntimeSeconds": getattr(task, "max_runtime_seconds", None),
+            "skills": getattr(task, "skills", None),
+            "modelOverride": getattr(task, "model_override", None),
+            "goalMode": getattr(task, "goal_mode", None),
+            "goalMaxTurns": getattr(task, "goal_max_turns", None),
+            "sessionId": getattr(task, "session_id", None),
+            "blockKind": getattr(task, "block_kind", None),
+            "blockRecurrences": getattr(task, "block_recurrences", None),
+            "board": board,
+        }
+
+    @staticmethod
+    def _kanban_comment_payload(comment: Any) -> Dict[str, Any]:
+        return {
+            "id": getattr(comment, "id", None),
+            "taskId": getattr(comment, "task_id", None),
+            "author": getattr(comment, "author", None),
+            "body": getattr(comment, "body", None),
+            "createdAt": getattr(comment, "created_at", None),
+        }
+
+    @staticmethod
+    def _kanban_event_payload(event: Any) -> Dict[str, Any]:
+        return {
+            "id": getattr(event, "id", None),
+            "taskId": getattr(event, "task_id", None),
+            "kind": getattr(event, "kind", None),
+            "payload": getattr(event, "payload", None),
+            "createdAt": getattr(event, "created_at", None),
+            "runId": getattr(event, "run_id", None),
+        }
+
+    @staticmethod
+    def _kanban_board_from_request(request: "web.Request", body: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        raw = request.match_info.get("board") or request.query.get("board")
+        if (raw is None or str(raw).strip() == "") and body:
+            raw = body.get("board")
+        if raw is None:
+            return None
+        board = str(raw).strip()
+        if not board:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", board):
+            raise ValueError("board must be a slug of letters, numbers, dots, underscores, or hyphens")
+        return board
+
+    @staticmethod
+    def _kanban_error(message: str, status: int) -> "web.Response":
+        text = _redact_api_error_text(message) if status >= 500 else message
+        return web.json_response(_openai_error(text), status=status)
+
+    async def _handle_kanban_boards(self, request: "web.Request") -> "web.Response":
+        """GET /api/kanban/boards — list Hermes Kanban boards."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            boards = await asyncio.to_thread(kb.list_boards, include_archived=False)
+            return web.json_response({"ok": True, "boards": boards})
+        except Exception as exc:
+            logger.exception("[%s] kanban board list failed", self.name)
+            return self._kanban_error(str(exc) or "kanban board list failed", 500)
+
+    async def _handle_kanban_tasks(self, request: "web.Request") -> "web.Response":
+        """GET /api/kanban/tasks — list Hermes Kanban tasks."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            board = self._kanban_board_from_request(request)
+            status_query = request.query.get("status", "open")
+            statuses = [s.strip() for s in status_query.split(",") if s.strip()]
+            limit = max(1, self._parse_nonnegative_int(request.query.get("limit"), default=100, maximum=500))
+
+            def _list() -> list[Any]:
+                with kb.connect_closing(board=board) as conn:
+                    if not statuses or statuses == ["all"]:
+                        return kb.list_tasks(conn, status=None, limit=limit)
+                    if statuses == ["open"]:
+                        rows = kb.list_tasks(conn, status=None, limit=max(limit * 4, limit))
+                        return [task for task in rows if task.status not in {"done", "archived"}][:limit]
+                    rows: list[Any] = []
+                    seen: set[str] = set()
+                    for status in statuses:
+                        for task in kb.list_tasks(conn, status=status, limit=limit):
+                            if task.id not in seen:
+                                seen.add(task.id)
+                                rows.append(task)
+                    rows.sort(key=lambda task: int(getattr(task, "created_at", 0) or 0), reverse=True)
+                    return rows[:limit]
+
+            tasks = await asyncio.to_thread(_list)
+            return web.json_response({"ok": True, "board": board or "default", "tasks": [self._kanban_task_payload(task, board=board or "default") for task in tasks]})
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban task list failed", self.name)
+            return self._kanban_error(str(exc) or "kanban task list failed", 500)
+
+    async def _handle_create_kanban_task(self, request: "web.Request") -> "web.Response":
+        """POST /api/kanban/tasks — create a Hermes Kanban task."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            body, body_error = await self._read_json_body(request)
+            if body_error:
+                return body_error
+            board = self._kanban_board_from_request(request, body)
+            title = str(body.get("title") or "").strip()
+            if not title:
+                return self._kanban_error("title is required", 400)
+            priority_raw = body.get("priority", 0)
+            try:
+                priority = int(priority_raw)
+            except (TypeError, ValueError):
+                priority_map = {"low": -1, "medium": 0, "normal": 0, "high": 1, "urgent": 2}
+                priority = priority_map.get(str(priority_raw).strip().lower(), 0)
+            initial_status = str(body.get("initialStatus") or body.get("initial_status") or "running").strip().lower()
+            if initial_status not in {"running", "blocked"}:
+                initial_status = "running"
+            max_runtime = body.get("maxRuntimeSeconds") if "maxRuntimeSeconds" in body else body.get("max_runtime_seconds")
+            try:
+                max_runtime_seconds = int(max_runtime) if max_runtime not in (None, "") else None
+            except (TypeError, ValueError):
+                return self._kanban_error("maxRuntimeSeconds must be an integer", 400)
+            skills = body.get("skills")
+            if isinstance(skills, str):
+                skills = [s.strip() for s in skills.split(",") if s.strip()]
+            elif not isinstance(skills, list):
+                skills = None
+
+            def _create() -> Any:
+                with kb.connect_closing(board=board) as conn:
+                    task_id = kb.create_task(
+                        conn,
+                        title=title,
+                        body=(str(body.get("body") or body.get("description") or "").strip() or None),
+                        assignee=(str(body.get("assignee") or "").strip() or None),
+                        created_by=(str(body.get("createdBy") or body.get("created_by") or "api_server").strip() or "api_server"),
+                        workspace_kind=(str(body.get("workspaceKind") or body.get("workspace_kind") or "scratch").strip() or "scratch"),
+                        workspace_path=(str(body.get("workspacePath") or body.get("workspace_path") or "").strip() or None),
+                        branch_name=(str(body.get("branchName") or body.get("branch_name") or "").strip() or None),
+                        tenant=(str(body.get("tenant") or "").strip() or None),
+                        priority=priority,
+                        idempotency_key=(str(body.get("idempotencyKey") or body.get("idempotency_key") or "").strip() or None),
+                        max_runtime_seconds=max_runtime_seconds,
+                        skills=skills,
+                        max_retries=None,
+                        goal_mode=bool(body.get("goalMode") or body.get("goal_mode") or False),
+                        initial_status=initial_status,
+                        session_id=(str(body.get("sessionId") or body.get("session_id") or "").strip() or None),
+                        board=board,
+                        project_id=(str(body.get("projectId") or body.get("project_id") or "").strip() or None),
+                    )
+                    task = kb.get_task(conn, task_id)
+                    return task
+
+            task = await asyncio.to_thread(_create)
+            if task is None:
+                return self._kanban_error("unable to create kanban task", 500)
+            return web.json_response({"ok": True, "task": self._kanban_task_payload(task, board=board or "default")}, status=201)
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban task create failed", self.name)
+            return self._kanban_error(str(exc) or "kanban task create failed", 500)
+
+    async def _handle_get_kanban_task(self, request: "web.Request") -> "web.Response":
+        """GET /api/kanban/tasks/{task_id} — get task, comments, and events."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            board = self._kanban_board_from_request(request)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+
+            def _get() -> tuple[Any, list[Any], list[Any]]:
+                with kb.connect_closing(board=board) as conn:
+                    task = kb.get_task(conn, task_id)
+                    if task is None:
+                        return None, [], []
+                    return task, kb.list_comments(conn, task_id), kb.list_events(conn, task_id)
+
+            task, comments, events = await asyncio.to_thread(_get)
+            if task is None:
+                return self._kanban_error("kanban task not found", 404)
+            return web.json_response({
+                "ok": True,
+                "task": self._kanban_task_payload(task, board=board or "default"),
+                "comments": [self._kanban_comment_payload(comment) for comment in comments],
+                "events": [self._kanban_event_payload(event) for event in events],
+            })
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban task get failed", self.name)
+            return self._kanban_error(str(exc) or "kanban task get failed", 500)
+
+    async def _handle_add_kanban_comment(self, request: "web.Request") -> "web.Response":
+        """POST /api/kanban/tasks/{task_id}/comments — add a task comment."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            body, body_error = await self._read_json_body(request)
+            if body_error:
+                return body_error
+            board = self._kanban_board_from_request(request, body)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+            comment_body = str(body.get("body") or body.get("comment") or "").strip()
+            if not comment_body:
+                return self._kanban_error("comment body is required", 400)
+            author = str(body.get("author") or body.get("createdBy") or "api_server").strip() or "api_server"
+
+            def _comment() -> tuple[Any, list[Any]]:
+                with kb.connect_closing(board=board) as conn:
+                    task = kb.get_task(conn, task_id)
+                    if task is None:
+                        return None, []
+                    kb.add_comment(conn, task_id, author, comment_body)
+                    return kb.get_task(conn, task_id), kb.list_comments(conn, task_id)
+
+            task, comments = await asyncio.to_thread(_comment)
+            if task is None:
+                return self._kanban_error("kanban task not found", 404)
+            return web.json_response({
+                "ok": True,
+                "task": self._kanban_task_payload(task, board=board or "default"),
+                "comments": [self._kanban_comment_payload(comment) for comment in comments],
+            }, status=201)
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban comment failed", self.name)
+            return self._kanban_error(str(exc) or "kanban comment failed", 500)
+
+    async def _handle_unblock_kanban_task(self, request: "web.Request") -> "web.Response":
+        """POST /api/kanban/tasks/{task_id}/unblock — unblock a blocked task."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            body, body_error = await self._read_json_body(request)
+            if body_error:
+                return body_error
+            board = self._kanban_board_from_request(request, body)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+
+            def _unblock() -> Any:
+                with kb.connect_closing(board=board) as conn:
+                    if kb.get_task(conn, task_id) is None:
+                        return None
+                    kb.unblock_task(conn, task_id)
+                    return kb.get_task(conn, task_id)
+
+            task = await asyncio.to_thread(_unblock)
+            if task is None:
+                return self._kanban_error("kanban task not found", 404)
+            return web.json_response({"ok": True, "task": self._kanban_task_payload(task, board=board or "default")})
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban unblock failed", self.name)
+            return self._kanban_error(str(exc) or "kanban unblock failed", 500)
+
+    async def _handle_kanban_task_log(self, request: "web.Request") -> "web.Response":
+        """GET /api/kanban/tasks/{task_id}/log — read a worker log tail."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+            board = self._kanban_board_from_request(request)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+            tail_bytes = max(1, self._parse_nonnegative_int(request.query.get("tailBytes") or request.query.get("tail_bytes"), default=65536, maximum=1048576))
+            text = await asyncio.to_thread(kb.read_worker_log, task_id, tail_bytes=tail_bytes, board=board)
+            return web.json_response({"ok": True, "taskId": task_id, "board": board or "default", "log": text or "", "available": text is not None})
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban log failed", self.name)
+            return self._kanban_error(str(exc) or "kanban log failed", 500)
+
     async def _handle_list_jobs(self, request: "web.Request") -> "web.Response":
         """GET /api/jobs — list all cron jobs."""
         auth_err = self._check_auth(request)
@@ -4787,6 +5103,15 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_post("/v1/responses", self._handle_responses)
             self._app.router.add_get("/v1/responses/{response_id}", self._handle_get_response)
             self._app.router.add_delete("/v1/responses/{response_id}", self._handle_delete_response)
+            # Hermes Kanban API for first-party dashboards (auth: API_SERVER_KEY)
+            self._app.router.add_get("/api/kanban/boards", self._handle_kanban_boards)
+            self._app.router.add_get("/api/kanban/tasks", self._handle_kanban_tasks)
+            self._app.router.add_post("/api/kanban/tasks", self._handle_create_kanban_task)
+            self._app.router.add_get("/api/kanban/tasks/{task_id}", self._handle_get_kanban_task)
+            self._app.router.add_post("/api/kanban/tasks/{task_id}/comments", self._handle_add_kanban_comment)
+            self._app.router.add_post("/api/kanban/tasks/{task_id}/unblock", self._handle_unblock_kanban_task)
+            self._app.router.add_get("/api/kanban/tasks/{task_id}/log", self._handle_kanban_task_log)
+
             # Cron jobs management API
             self._app.router.add_get("/api/jobs", self._handle_list_jobs)
             self._app.router.add_post("/api/jobs", self._handle_create_job)

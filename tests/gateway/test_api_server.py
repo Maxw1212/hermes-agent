@@ -24,7 +24,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
     ResponseStore,
@@ -617,12 +617,15 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
     app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
     app.router.add_get("/api/kanban/boards", adapter._handle_kanban_boards)
+    app.router.add_get("/api/kanban/home-channels", adapter._handle_kanban_home_channels)
     app.router.add_get("/api/kanban/tasks", adapter._handle_kanban_tasks)
     app.router.add_post("/api/kanban/tasks", adapter._handle_create_kanban_task)
     app.router.add_get("/api/kanban/tasks/{task_id}", adapter._handle_get_kanban_task)
     app.router.add_post("/api/kanban/tasks/{task_id}/comments", adapter._handle_add_kanban_comment)
     app.router.add_post("/api/kanban/tasks/{task_id}/unblock", adapter._handle_unblock_kanban_task)
     app.router.add_get("/api/kanban/tasks/{task_id}/log", adapter._handle_kanban_task_log)
+    app.router.add_post("/api/kanban/tasks/{task_id}/home-subscribe/{platform}", adapter._handle_subscribe_kanban_home)
+    app.router.add_delete("/api/kanban/tasks/{task_id}/home-subscribe/{platform}", adapter._handle_unsubscribe_kanban_home)
     return app
 
 
@@ -4148,3 +4151,68 @@ class TestKanbanEndpoints:
             log_payload = await log_resp.json()
             assert log_payload["taskId"] == task_id
             assert "available" in log_payload
+
+    @pytest.mark.asyncio
+    async def test_home_channel_subscription_toggles_notify_subs(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+        adapter = _make_adapter(api_key="sk-secret")
+        headers = {"Authorization": "Bearer sk-secret"}
+        app = _create_app(adapter)
+        gateway_config = GatewayConfig(
+            platforms={
+                Platform.SLACK: PlatformConfig(
+                    enabled=True,
+                    home_channel=HomeChannel(
+                        platform=Platform.SLACK,
+                        chat_id="C123",
+                        thread_id="T456",
+                        name="Slack Home",
+                    ),
+                )
+            }
+        )
+
+        with patch("gateway.config.load_gateway_config", return_value=gateway_config):
+            async with TestClient(TestServer(app)) as cli:
+                create_resp = await cli.post(
+                    "/api/kanban/tasks",
+                    headers=headers,
+                    json={"title": "Notify me", "assignee": "default"},
+                )
+                task_id = (await create_resp.json())["task"]["id"]
+
+                before_resp = await cli.get(
+                    f"/api/kanban/home-channels?task_id={task_id}",
+                    headers=headers,
+                )
+                assert before_resp.status == 200
+                before = await before_resp.json()
+                assert before["home_channels"] == [
+                    {
+                        "platform": "slack",
+                        "chat_id": "C123",
+                        "thread_id": "T456",
+                        "name": "Slack Home",
+                        "subscribed": False,
+                    }
+                ]
+
+                sub_resp = await cli.post(
+                    f"/api/kanban/tasks/{task_id}/home-subscribe/slack",
+                    headers=headers,
+                    json={},
+                )
+                assert sub_resp.status == 200
+                subscribed = await sub_resp.json()
+                assert subscribed["home_channel"]["subscribed"] is True
+                assert subscribed["home_channels"][0]["subscribed"] is True
+
+                unsub_resp = await cli.delete(
+                    f"/api/kanban/tasks/{task_id}/home-subscribe/slack",
+                    headers=headers,
+                    json={},
+                )
+                assert unsub_resp.status == 200
+                unsubscribed = await unsub_resp.json()
+                assert unsubscribed["home_channel"]["subscribed"] is False
+                assert unsubscribed["home_channels"][0]["subscribed"] is False

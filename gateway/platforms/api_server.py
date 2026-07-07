@@ -3610,6 +3610,59 @@ class APIServerAdapter(BasePlatformAdapter):
         }
 
     @staticmethod
+    def _kanban_configured_home_channels() -> list[Dict[str, str]]:
+        """Return configured gateway home channels in a dashboard-safe shape."""
+        try:
+            from gateway.config import load_gateway_config
+
+            gw_cfg = load_gateway_config()
+        except Exception:
+            return []
+        result: list[Dict[str, str]] = []
+        for platform, platform_cfg in getattr(gw_cfg, "platforms", {}).items():
+            home = getattr(platform_cfg, "home_channel", None) if platform_cfg else None
+            if not home:
+                continue
+            platform_name = getattr(platform, "value", str(platform))
+            result.append({
+                "platform": platform_name,
+                "chat_id": str(getattr(home, "chat_id", "")),
+                "thread_id": str(getattr(home, "thread_id", None) or ""),
+                "name": str(getattr(home, "name", None) or "Home"),
+            })
+        result.sort(key=lambda row: row["platform"])
+        return result
+
+    @staticmethod
+    def _kanban_home_sub_key(row: Dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(row.get("platform") or ""),
+            str(row.get("chat_id") or ""),
+            str(row.get("thread_id") or ""),
+        )
+
+    @classmethod
+    def _kanban_home_channel_rows(
+        cls,
+        homes: list[Dict[str, str]],
+        subs: list[Dict[str, Any]],
+    ) -> list[Dict[str, Any]]:
+        subscribed = {cls._kanban_home_sub_key(sub) for sub in subs}
+        return [
+            {**home, "subscribed": cls._kanban_home_sub_key(home) in subscribed}
+            for home in homes
+        ]
+
+    @staticmethod
+    def _kanban_active_profile_name() -> str:
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+
+            return get_active_profile_name() or "default"
+        except Exception:
+            return "default"
+
+    @staticmethod
     def _kanban_board_from_request(request: "web.Request", body: Optional[Dict[str, Any]] = None) -> Optional[str]:
         raw = request.match_info.get("board") or request.query.get("board")
         if (raw is None or str(raw).strip() == "") and body:
@@ -3866,6 +3919,130 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.exception("[%s] kanban log failed", self.name)
             return self._kanban_error(str(exc) or "kanban log failed", 500)
+
+    async def _handle_kanban_home_channels(self, request: "web.Request") -> "web.Response":
+        """GET /api/kanban/home-channels — list gateway home-channel notify toggles."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+
+            board = self._kanban_board_from_request(request)
+            task_id = str(request.query.get("task_id") or request.query.get("taskId") or "").strip()
+            homes = self._kanban_configured_home_channels()
+            subs: list[Dict[str, Any]] = []
+            if task_id:
+                def _list_subs() -> list[Dict[str, Any]]:
+                    with kb.connect_closing(board=board) as conn:
+                        return kb.list_notify_subs(conn, task_id)
+
+                subs = await asyncio.to_thread(_list_subs)
+            return web.json_response({
+                "ok": True,
+                "board": board or "default",
+                "taskId": task_id or None,
+                "home_channels": self._kanban_home_channel_rows(homes, subs),
+            })
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban home channel list failed", self.name)
+            return self._kanban_error(str(exc) or "kanban home channel list failed", 500)
+
+    async def _handle_subscribe_kanban_home(self, request: "web.Request") -> "web.Response":
+        """POST /api/kanban/tasks/{task_id}/home-subscribe/{platform}."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+
+            body, body_error = await self._read_json_body(request)
+            if body_error:
+                return body_error
+            board = self._kanban_board_from_request(request, body)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+            platform = str(request.match_info.get("platform") or "").strip()
+            homes = self._kanban_configured_home_channels()
+            home = next((row for row in homes if row["platform"] == platform), None)
+            if not home:
+                return self._kanban_error(f"No home channel configured for platform {platform!r}", 404)
+
+            def _subscribe() -> tuple[Any, list[Dict[str, Any]]]:
+                with kb.connect_closing(board=board) as conn:
+                    task = kb.get_task(conn, task_id)
+                    if task is None:
+                        return None, []
+                    kb.add_notify_sub(
+                        conn,
+                        task_id=task_id,
+                        platform=platform,
+                        chat_id=home["chat_id"],
+                        thread_id=home["thread_id"] or None,
+                        notifier_profile=self._kanban_active_profile_name(),
+                    )
+                    return task, kb.list_notify_subs(conn, task_id)
+
+            task, subs = await asyncio.to_thread(_subscribe)
+            if task is None:
+                return self._kanban_error("kanban task not found", 404)
+            return web.json_response({
+                "ok": True,
+                "board": board or "default",
+                "taskId": task_id,
+                "home_channel": {**home, "subscribed": True},
+                "home_channels": self._kanban_home_channel_rows(homes, subs),
+            })
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban home subscribe failed", self.name)
+            return self._kanban_error(str(exc) or "kanban home subscribe failed", 500)
+
+    async def _handle_unsubscribe_kanban_home(self, request: "web.Request") -> "web.Response":
+        """DELETE /api/kanban/tasks/{task_id}/home-subscribe/{platform}."""
+        auth_error = self._check_auth(request)
+        if auth_error:
+            return auth_error
+        try:
+            from hermes_cli import kanban_db as kb
+
+            body, body_error = await self._read_json_body(request)
+            if body_error:
+                return body_error
+            board = self._kanban_board_from_request(request, body)
+            task_id = str(request.match_info.get("task_id") or "").strip()
+            platform = str(request.match_info.get("platform") or "").strip()
+            homes = self._kanban_configured_home_channels()
+            home = next((row for row in homes if row["platform"] == platform), None)
+            if not home:
+                return self._kanban_error(f"No home channel configured for platform {platform!r}", 404)
+
+            def _unsubscribe() -> list[Dict[str, Any]]:
+                with kb.connect_closing(board=board) as conn:
+                    kb.remove_notify_sub(
+                        conn,
+                        task_id=task_id,
+                        platform=platform,
+                        chat_id=home["chat_id"],
+                        thread_id=home["thread_id"] or None,
+                    )
+                    return kb.list_notify_subs(conn, task_id)
+
+            subs = await asyncio.to_thread(_unsubscribe)
+            return web.json_response({
+                "ok": True,
+                "board": board or "default",
+                "taskId": task_id,
+                "home_channel": {**home, "subscribed": False},
+                "home_channels": self._kanban_home_channel_rows(homes, subs),
+            })
+        except ValueError as exc:
+            return self._kanban_error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[%s] kanban home unsubscribe failed", self.name)
+            return self._kanban_error(str(exc) or "kanban home unsubscribe failed", 500)
 
     async def _handle_list_jobs(self, request: "web.Request") -> "web.Response":
         """GET /api/jobs — list all cron jobs."""
@@ -5105,12 +5282,15 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_delete("/v1/responses/{response_id}", self._handle_delete_response)
             # Hermes Kanban API for first-party dashboards (auth: API_SERVER_KEY)
             self._app.router.add_get("/api/kanban/boards", self._handle_kanban_boards)
+            self._app.router.add_get("/api/kanban/home-channels", self._handle_kanban_home_channels)
             self._app.router.add_get("/api/kanban/tasks", self._handle_kanban_tasks)
             self._app.router.add_post("/api/kanban/tasks", self._handle_create_kanban_task)
             self._app.router.add_get("/api/kanban/tasks/{task_id}", self._handle_get_kanban_task)
             self._app.router.add_post("/api/kanban/tasks/{task_id}/comments", self._handle_add_kanban_comment)
             self._app.router.add_post("/api/kanban/tasks/{task_id}/unblock", self._handle_unblock_kanban_task)
             self._app.router.add_get("/api/kanban/tasks/{task_id}/log", self._handle_kanban_task_log)
+            self._app.router.add_post("/api/kanban/tasks/{task_id}/home-subscribe/{platform}", self._handle_subscribe_kanban_home)
+            self._app.router.add_delete("/api/kanban/tasks/{task_id}/home-subscribe/{platform}", self._handle_unsubscribe_kanban_home)
 
             # Cron jobs management API
             self._app.router.add_get("/api/jobs", self._handle_list_jobs)

@@ -76,6 +76,29 @@ def _lock_api_is_absent_on_session_db(lock_db: Any) -> bool:
         return False
 
 
+def _fresh_session_warning_due(compression_count: int) -> bool:
+    """Return whether an actionable fresh-session reminder is due.
+
+    Defaults warn at the third compression and every third additional
+    compression. Set ``compression.fresh_session_warning_after`` to zero to
+    disable the reminder.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        compression_cfg = load_config().get("compression") or {}
+        after = int(compression_cfg.get("fresh_session_warning_after", 3))
+        repeat = int(compression_cfg.get("fresh_session_warning_repeat_every", 3))
+    except (TypeError, ValueError, OSError):
+        after, repeat = 3, 3
+
+    if after <= 0 or compression_count < after:
+        return False
+    if compression_count == after:
+        return True
+    return repeat > 0 and (compression_count - after) % repeat == 0
+
+
 def _compression_lock_holder(agent: Any) -> str:
     """Build a unique holder id for the lock: pid:tid:agent-instance:uuid.
 
@@ -1019,17 +1042,16 @@ def compress_context(
         except Exception as _me_err:
             logger.debug("memory manager on_session_switch (compression): %s", _me_err)
 
-        # Warn on repeated compressions (quality degrades with each pass).
-        # Route through _emit_status (like the other compression warnings above)
-        # so the warning reaches the TUI / Telegram / Discord via status_callback,
-        # not just CLI stdout. _emit_status still _vprints for the CLI, and
-        # storing it on _compression_warning lets replay_compression_warning
-        # re-deliver it once a late-bound gateway status_callback is wired (#36908).
+        # Warn when repeated compressions make the session expensive. This
+        # actionable message intentionally avoids the gateway's routine
+        # compression-noise filter so it reaches human-facing chat surfaces.
         _cc = agent.context_compressor.compression_count
-        if _cc >= 2:
+        if _fresh_session_warning_due(_cc):
             _cc_msg = (
-                f"{agent.log_prefix}⚠️  Session compressed {_cc} times — "
-                f"accuracy may degrade. Consider /new to start fresh."
+                f"{agent.log_prefix}⚠️ Context cost warning: this session has been "
+                f"compacted {_cc} times and is repeatedly resending a large history. "
+                f"When the current task reaches a safe stopping point, use `!clear` "
+                f"in Slack (or `/new` elsewhere) before continuing."
             )
             agent._compression_warning = _cc_msg
             agent._emit_status(_cc_msg)

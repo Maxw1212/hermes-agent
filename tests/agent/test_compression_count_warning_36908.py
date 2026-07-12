@@ -54,8 +54,8 @@ def test_repeated_compression_warning_routed_through_emit_status(tmp_path: Path)
     sid = "PARENT_36908"
     db.create_session(sid, source="cli")
 
-    # compression_count == 2 → the "compressed N times" warning should fire.
-    agent = _build_agent_with_db(db, sid, compression_count=2)
+    # compression_count == 3 → the actionable context-cost warning should fire.
+    agent = _build_agent_with_db(db, sid, compression_count=3)
 
     emitted: list[str] = []
     agent._emit_status = lambda message: emitted.append(message)
@@ -64,11 +64,13 @@ def test_repeated_compression_warning_routed_through_emit_status(tmp_path: Path)
     agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     # The warning reached the gateway-aware channel...
-    assert any("compressed 2 times" in m.lower() for m in emitted), (
-        f"repeated-compression warning not emitted via _emit_status: {emitted}"
+    assert any("context cost warning" in m.lower() and "!clear" in m for m in emitted), (
+        f"actionable context-cost warning not emitted via _emit_status: {emitted}"
     )
     # ...and was stored for late-bound gateway status_callback replay.
-    assert "compressed 2 times" in (getattr(agent, "_compression_warning", "") or "").lower()
+    warning = getattr(agent, "_compression_warning", "") or ""
+    assert "compacted 3 times" in warning.lower()
+    assert "!clear" in warning
 
 
 def test_no_warning_below_threshold(tmp_path: Path) -> None:
@@ -76,12 +78,29 @@ def test_no_warning_below_threshold(tmp_path: Path) -> None:
     sid = "PARENT_36908_ONCE"
     db.create_session(sid, source="cli")
 
-    # compression_count == 1 → no repeated-compression warning.
-    agent = _build_agent_with_db(db, sid, compression_count=1)
+    # compression_count == 2 → still below the default warning threshold.
+    agent = _build_agent_with_db(db, sid, compression_count=2)
     emitted: list[str] = []
     agent._emit_status = lambda message: emitted.append(message)
 
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
     agent._compress_context(messages, "sys", approx_tokens=120_000)
 
-    assert not any("compressed" in m.lower() and "times" in m.lower() for m in emitted)
+    assert not any("context cost warning" in m.lower() for m in emitted)
+
+
+def test_warning_repeats_only_at_configured_interval(tmp_path: Path) -> None:
+    db = SessionDB(db_path=tmp_path / "state.db")
+    for count, expected in ((3, True), (4, False), (5, False), (6, True)):
+        sid = f"REPEAT_{count}"
+        db.create_session(sid, source="cli")
+        agent = _build_agent_with_db(db, sid, compression_count=count)
+        emitted: list[str] = []
+        agent._emit_status = emitted.append
+        agent._compress_context(
+            [{"role": "user", "content": f"m{i}"} for i in range(20)],
+            "sys",
+            approx_tokens=120_000,
+        )
+        found = any("context cost warning" in m.lower() for m in emitted)
+        assert found is expected

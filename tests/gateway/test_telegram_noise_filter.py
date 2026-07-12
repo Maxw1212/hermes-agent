@@ -69,6 +69,15 @@ def test_programmatic_surfaces_keep_raw_status():
 
 
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)
+def test_actionable_context_cost_warning_reaches_chat(platform):
+    message = (
+        "⚠️ Context cost warning: this session has been compacted 3 times. "
+        "Use `!clear` in Slack (or `/new` elsewhere)."
+    )
+    assert _prepare_gateway_status_message(platform, "warn", message) == message
+
+
+@pytest.mark.parametrize("platform", CHAT_PLATFORMS)
 @pytest.mark.parametrize("message", NOISY_STATUS_MESSAGES)
 def test_all_chat_gateways_suppress_noise(platform, message):
     """Operational lifecycle/retry noise must be suppressed on every chat surface."""

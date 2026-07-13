@@ -33,6 +33,7 @@ class TestHonchoClientConfigDefaults:
         assert config.timeout is None
         assert config.enabled is False
         assert config.save_messages is True
+        assert config.filter_operational_messages is True
         assert config.session_strategy == "per-directory"
         assert config.recall_mode == "hybrid"
         assert config.session_peer_prefix is False
@@ -108,6 +109,7 @@ class TestFromGlobalConfig:
             "aiPeer": "hermes-custom",
             "enabled": True,
             "saveMessages": False,
+            "filterOperationalMessages": False,
             "contextTokens": 2000,
             "sessionStrategy": "per-project",
             "sessionPeerPrefix": True,
@@ -131,6 +133,7 @@ class TestFromGlobalConfig:
         assert config.peer_name == "alice"
         assert config.enabled is True
         assert config.save_messages is False
+        assert config.filter_operational_messages is False
         assert config.session_strategy == "per-project"
         assert config.session_peer_prefix is True
 
@@ -151,6 +154,20 @@ class TestFromGlobalConfig:
         config = HonchoClientConfig.from_global_config(config_path=config_file)
         assert config.workspace_id == "host-ws"
         assert config.ai_peer == "host-ai"
+
+    def test_operational_filter_host_block_overrides_root(self, tmp_path):
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps({
+            "apiKey": "key",
+            "filterOperationalMessages": True,
+            "hosts": {
+                "hermes": {"filterOperationalMessages": False},
+            },
+        }))
+
+        config = HonchoClientConfig.from_global_config(config_path=config_file)
+
+        assert config.filter_operational_messages is False
 
     def test_root_fields_used_when_no_host_block(self, tmp_path):
         config_file = tmp_path / "config.json"

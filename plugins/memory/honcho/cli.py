@@ -47,7 +47,8 @@ def clone_honcho_for_profile(profile_name: str) -> bool:
     for key in ("recallMode", "writeFrequency", "sessionStrategy",
                 "sessionPeerPrefix", "contextTokens", "dialecticReasoningLevel",
                 "dialecticDynamic", "dialecticMaxChars", "messageMaxChars",
-                "dialecticMaxInputChars", "saveMessages", "observation",
+                "dialecticMaxInputChars", "saveMessages",
+                "filterOperationalMessages", "observation",
                 "pinUserPeer", "userPeerAliases", "runtimePeerPrefix"):
         val = default_block.get(key)
         if val is not None:
@@ -117,7 +118,7 @@ def cmd_enable(args) -> None:
         for key in ("recallMode", "writeFrequency", "sessionStrategy",
                     "contextTokens", "dialecticReasoningLevel", "dialecticDynamic",
                     "dialecticMaxChars", "messageMaxChars", "dialecticMaxInputChars",
-                    "saveMessages", "observation"):
+                    "saveMessages", "filterOperationalMessages", "observation"):
             val = default_block.get(key)
             if val is not None and key not in block:
                 block[key] = val
@@ -924,6 +925,7 @@ def cmd_setup(args) -> None:
 
     hermes_host["enabled"] = True
     hermes_host.setdefault("saveMessages", True)
+    hermes_host.setdefault("filterOperationalMessages", True)
 
     _write_config(cfg)
     print(f"\n  Config written to {write_path}")

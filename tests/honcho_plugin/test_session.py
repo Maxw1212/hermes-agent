@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from plugins.memory.honcho.session import (
     HonchoSession,
     HonchoSessionManager,
+    normalize_message_for_honcho,
 )
 from plugins.memory.honcho import HonchoMemoryProvider
 
@@ -97,6 +98,144 @@ class TestHonchoSession:
         original = session.updated_at
         session.clear()
         assert session.updated_at >= original
+
+
+# ---------------------------------------------------------------------------
+# Honcho ingestion filtering
+# ---------------------------------------------------------------------------
+
+
+_PROCESS_COMPLETION = (
+    "[IMPORTANT: Background process proc_7f91 completed normally (exit code 0).\n"
+    "Command: scripts/run_tests.sh tests/honcho_plugin/test_session.py -q\n"
+    "Output:\n"
+    "================ 12 passed in 1.04s ================]"
+)
+
+
+class TestNormalizeMessageForHoncho:
+    def test_process_completion_wrappers_are_excluded(self):
+        assert normalize_message_for_honcho(_PROCESS_COMPLETION) is None
+        assert normalize_message_for_honcho(
+            "[SYSTEM: Background process completed]"
+        ) is None
+
+    def test_command_and_tool_blocks_are_removed_but_semantic_prose_survives(self):
+        content = (
+            "Please preserve the user's decision.\n\n"
+            "<command>\npytest -q tests/honcho_plugin\n</command>\n\n"
+            "<tool_result>\nFAILED test_sync -- pid 4812\n</tool_result>\n\n"
+            "Decision: filter only at the Honcho boundary."
+        )
+
+        assert normalize_message_for_honcho(content) == (
+            "Please preserve the user's decision.\n\n"
+            "Decision: filter only at the Honcho boundary."
+        )
+
+    def test_payload_only_command_block_is_excluded(self):
+        content = "```terminal-output\npid=4812\n14 passed\n```"
+
+        assert normalize_message_for_honcho(content) is None
+
+    def test_tool_execution_status_is_excluded(self):
+        content = (
+            "[Tool execution skipped — terminal was not started. "
+            "User sent a new message]"
+        )
+
+        assert normalize_message_for_honcho(content) is None
+
+    def test_ordinary_user_request_is_preserved_verbatim(self):
+        content = (
+            "I prefer quiet background processes. Please explain this command, "
+            "but keep it in semantic recall:\n```bash\npytest -q\n```"
+        )
+
+        assert normalize_message_for_honcho(content) == content
+
+    def test_assistant_final_summary_is_preserved_verbatim(self):
+        content = (
+            "Implemented a narrow Honcho-boundary filter. The focused tests "
+            "pass, saveMessages remains enabled, and semantic recall is unchanged."
+        )
+
+        assert normalize_message_for_honcho(content) == content
+
+
+class TestHonchoIngestionBoundary:
+    @staticmethod
+    def _make_manager(*, filter_operational_messages=True):
+        from plugins.memory.honcho.client import HonchoClientConfig
+
+        config = HonchoClientConfig(
+            write_frequency="turn",
+            filter_operational_messages=filter_operational_messages,
+        )
+        manager = HonchoSessionManager(config=config)
+        session = HonchoSession(
+            key="telegram:12345",
+            user_peer_id="user-telegram-12345",
+            assistant_peer_id="hermes-assistant",
+            honcho_session_id="telegram-12345",
+        )
+        user_peer = MagicMock()
+        assistant_peer = MagicMock()
+        user_peer.message.side_effect = lambda content: ("user", content)
+        assistant_peer.message.side_effect = lambda content: ("assistant", content)
+        manager._get_or_create_peer = MagicMock(
+            side_effect=lambda peer_id: (
+                user_peer
+                if peer_id == session.user_peer_id
+                else assistant_peer
+            )
+        )
+        remote_session = MagicMock()
+        manager._sessions_cache[session.honcho_session_id] = remote_session
+        return manager, session, user_peer, assistant_peer, remote_session
+
+    def test_process_wrapper_is_dropped_but_assistant_summary_is_synced(self):
+        manager, session, user_peer, assistant_peer, remote = self._make_manager()
+        summary = (
+            "The requested filter is implemented. Tests pass and the user's "
+            "preference for concise memory remains available for recall."
+        )
+        session.add_message("user", _PROCESS_COMPLETION)
+        session.add_message("assistant", summary)
+
+        assert manager._flush_session(session) is True
+
+        user_peer.message.assert_not_called()
+        assistant_peer.message.assert_called_once_with(summary)
+        remote.add_messages.assert_called_once_with([("assistant", summary)])
+        assert session.messages[0]["_synced"] is True
+        assert session.messages[0]["_honcho_filtered"] is True
+        assert session.messages[1]["_synced"] is True
+
+    def test_command_payload_is_normalized_before_peer_message_creation(self):
+        manager, session, user_peer, _, remote = self._make_manager()
+        session.add_message(
+            "user",
+            "Remember my preference.\n\n<command>\npytest -q\n</command>\n\n"
+            "Use focused tests first.",
+        )
+
+        assert manager._flush_session(session) is True
+
+        expected = "Remember my preference.\n\nUse focused tests first."
+        user_peer.message.assert_called_once_with(expected)
+        remote.add_messages.assert_called_once_with([("user", expected)])
+
+    def test_filter_can_be_disabled_without_disabling_message_saves(self):
+        manager, session, user_peer, _, remote = self._make_manager(
+            filter_operational_messages=False
+        )
+        session.add_message("user", _PROCESS_COMPLETION)
+
+        assert manager._flush_session(session) is True
+
+        user_peer.message.assert_called_once_with(_PROCESS_COMPLETION)
+        remote.add_messages.assert_called_once_with([("user", _PROCESS_COMPLETION)])
 
 
 # ---------------------------------------------------------------------------

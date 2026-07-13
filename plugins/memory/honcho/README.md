@@ -119,6 +119,13 @@ The auto-injected dialectic scales `dialecticReasoningLevel` by query length: +1
 
 `run_conversation` strips leaked `<memory-context>` blocks from user input before processing. When `saveMessages` persists a turn that included injected context, the block can reappear in subsequent turns via message history. The sanitizer removes `<memory-context>` blocks plus associated system notes.
 
+At the outbound Honcho boundary, `filterOperationalMessages` defaults to `true`.
+It drops Hermes-generated process/delegation status envelopes and removes
+explicit command/tool payload fences while retaining surrounding prose. This
+keeps requests, preferences, decisions, and final summaries available to
+Honcho's observations and semantic search without teaching it transient PIDs,
+raw commands, or test output.
+
 ## Tools
 
 Five bidirectional tools. All accept an optional `peer` parameter (`"user"` or `"ai"`, default `"user"`).
@@ -214,6 +221,7 @@ Pick **[e]** at the prompt to set the three keys directly instead of going throu
 |-----|------|---------|-------------|
 | `writeFrequency` | string/int | `"async"` | `"async"` (background), `"turn"` (sync per turn), `"session"` (batch on end), or integer N (every N turns) |
 | `saveMessages` | bool | `true` | Persist messages to Honcho API |
+| `filterOperationalMessages` | bool | `true` | Exclude Hermes-generated background-process/delegation notifications and explicit command/tool payload blocks at the Honcho sync boundary. Set `false` only to restore legacy raw ingestion |
 
 ### Session Resolution
 
@@ -390,7 +398,8 @@ Presets:
       "dialecticReasoningLevel": "low",
       "dialecticDepth": 2,
       "dialecticMaxChars": 600,
-      "saveMessages": true
+      "saveMessages": true,
+      "filterOperationalMessages": true
     },
     "hermes_coder": {
       "enabled": true,

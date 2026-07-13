@@ -2200,6 +2200,13 @@ class TestSendTyping:
         adapter._app.client.assistant_threads_setStatus.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_nonblocking_reaction_mode_skips_assistant_status(self, adapter):
+        adapter.config.extra["typing_indicator_mode"] = "reaction"
+        adapter._app.client.assistant_threads_setStatus = AsyncMock()
+        await adapter.send_typing("C123", metadata={"thread_id": "parent_ts"})
+        adapter._app.client.assistant_threads_setStatus.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_handles_missing_scope_gracefully(self, adapter):
         adapter._app.client.assistant_threads_setStatus = AsyncMock(
             side_effect=Exception("missing_scope")

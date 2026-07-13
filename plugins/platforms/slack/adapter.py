@@ -1581,6 +1581,16 @@ class SlackAdapter(BasePlatformAdapter):
         if not self._app:
             return
 
+        # Slack's Assistant thread status disables the compose box while it is
+        # active. Workspaces that need interruptible busy turns can retain
+        # visible activity through the existing :eyes: reaction lifecycle and
+        # skip only the blocking Assistant status API.
+        indicator_mode = str(
+            self.config.extra.get("typing_indicator_mode", "assistant")
+        ).strip().lower()
+        if indicator_mode in {"reaction", "reactions", "nonblocking"}:
+            return
+
         thread_ts = None
         if metadata:
             thread_ts = metadata.get("thread_id") or metadata.get("thread_ts")

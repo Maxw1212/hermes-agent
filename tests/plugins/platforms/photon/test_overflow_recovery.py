@@ -139,6 +139,14 @@ class _EofStdout:
         return b""
 
 
+class _LinesStdout:
+    def __init__(self, *lines: bytes) -> None:
+        self._lines = iter((*lines, b""))
+
+    def readline(self) -> bytes:
+        return next(self._lines)
+
+
 class _DeadProc:
     """Minimal subprocess.Popen stand-in for a sidecar that has exited."""
 
@@ -200,6 +208,26 @@ async def test_clean_shutdown_does_not_raise_fatal(
 
 
 @pytest.mark.asyncio
+async def test_sidecar_handler_error_is_logged_at_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+    adapter._inbound_running = False
+    proc = _DeadProc(exit_code=0)
+    proc.stdout = _LinesStdout(
+        b"photon-sidecar: handler error: RST_STREAM code 2\n"
+    )
+
+    await adapter._supervise_sidecar(proc)  # type: ignore[arg-type]
+
+    assert any(
+        record.levelname == "WARNING"
+        and "handler error: RST_STREAM code 2" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
 async def test_degraded_stream_health_raises_retryable_fatal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -215,6 +243,7 @@ async def test_degraded_stream_health_raises_retryable_fatal(
                 "ok": False,
                 "state": "degraded",
                 "degradedForMs": 120000,
+                "restartAfterMs": 90000,
                 "lastIssue": "[spectrum.stream] stream interrupted; reconnecting",
             },
         }
@@ -234,3 +263,32 @@ async def test_degraded_stream_health_raises_retryable_fatal(
     assert adapter.fatal_error_code == "UPSTREAM_STREAM_DEGRADED"
     assert adapter.fatal_error_retryable is True
     assert notified == [True]
+
+
+@pytest.mark.asyncio
+async def test_transient_degraded_stream_keeps_bounded_sidecar_retry(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+    adapter._inbound_running = True
+    adapter._sidecar_health_interval = 0.0
+
+    async def _fake_call(path: str, payload: Dict[str, Any]) -> Any:
+        adapter._inbound_running = False
+        return {
+            "ok": True,
+            "stream": {
+                "ok": False,
+                "state": "degraded",
+                "degradedForMs": 2150,
+                "restartAfterMs": 90000,
+                "lastIssue": "Received RST_STREAM with code 2",
+            },
+        }
+
+    monkeypatch.setattr(adapter, "_sidecar_call", _fake_call)
+
+    await adapter._monitor_sidecar_health()
+
+    assert adapter.has_fatal_error is False
+    assert "sidecar retry remains in progress" in caplog.text

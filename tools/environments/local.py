@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from tools.environments.base import BaseEnvironment, _pipe_stdin
@@ -18,6 +19,63 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 _IS_WINDOWS = platform.system() == "Windows"
 
 logger = logging.getLogger(__name__)
+
+
+def _read_self_cgroup() -> str:
+    """Return this process's cgroup membership, or an empty string.
+
+    Linux exposes the effective cgroup here even when systemd environment
+    variables were scrubbed.  Keep this probe best-effort so non-Linux hosts
+    and restricted containers retain the existing local-terminal path.
+    """
+    try:
+        return Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _isolate_gateway_command(args: list[str]) -> list[str]:
+    """Move local commands into a transient scope beside the gateway service.
+
+    Commands spawned directly by a systemd gateway inherit its service cgroup;
+    a memory-heavy build can therefore OOM or throttle the gateway itself.
+    ``systemd-run --scope`` moves both its synchronous wrapper and descendants
+    to a sibling scope.  Scope mode is synchronous and inherits standard I/O,
+    deliberately keeping a tracked process in the existing Popen/process-group
+    lifecycle so output, exit status, timeout handling, and cancellation work.
+
+    Fail open when not inside a Hermes gateway service or systemd is absent.
+    This preserves local terminal support on macOS, Windows, WSL without
+    systemd, containers, and non-systemd Linux distributions.
+    """
+    if _IS_WINDOWS or not os.path.isdir("/run/systemd/system"):
+        return args
+
+    cgroup = _read_self_cgroup().lower()
+    if "hermes-gateway" not in cgroup or ".service" not in cgroup:
+        return args
+
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        logger.warning(
+            "Gateway local terminal command remains in the gateway cgroup: "
+            "systemd-run is unavailable."
+        )
+        return args
+
+    command = [systemd_run]
+    if "/user.slice/" in cgroup or "user@" in cgroup:
+        command.append("--user")
+    command.extend([
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice=hermes-workers.slice",
+        f"--unit=hermes-terminal-{uuid.uuid4().hex}.scope",
+        "--",
+    ])
+    command.extend(args)
+    return command
 
 
 def _msys_to_windows_path(cwd: str) -> str:
@@ -1218,6 +1276,7 @@ class LocalEnvironment(BaseEnvironment):
             if init_files:
                 cmd_string = _prepend_shell_init(cmd_string, init_files)
         args = [bash, "-l", "-c", cmd_string] if login else [bash, "-c", cmd_string]
+        args = _isolate_gateway_command(args)
         run_env = _make_run_env(self.env)
 
         # Recover when the cwd has been deleted out from under us — usually by

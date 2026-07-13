@@ -568,6 +568,24 @@ class PhotonAdapter(BasePlatformAdapter):
 
             state = str(stream.get("state") or "unknown")
             degraded_for_ms = stream.get("degradedForMs")
+            restart_after_ms = stream.get("restartAfterMs")
+            # The sidecar deliberately allows a bounded recovery window for
+            # transient gRPC resets. Do not turn the first degraded sample into
+            # an immediate reconnect; that defeats its capped retry loop.
+            if (
+                isinstance(degraded_for_ms, (int, float))
+                and isinstance(restart_after_ms, (int, float))
+                and restart_after_ms > 0
+                and degraded_for_ms < restart_after_ms
+            ):
+                logger.warning(
+                    "[photon] upstream stream recovering "
+                    "(degradedForMs=%s, reconnectAfterMs=%s); "
+                    "sidecar retry remains in progress",
+                    degraded_for_ms,
+                    restart_after_ms,
+                )
+                continue
             last_issue = str(stream.get("lastIssue") or "unknown stream issue")
             message = (
                 "Photon upstream stream degraded"
@@ -1033,7 +1051,13 @@ class PhotonAdapter(BasePlatformAdapter):
                 line = await loop.run_in_executor(None, stdout.readline)
                 if not line:
                     break
-                logger.info("[photon-sidecar] %s", line.decode("utf-8", "replace").rstrip())
+                text = line.decode("utf-8", "replace").rstrip()
+                # The loopback response is intentionally generic; preserve the
+                # real Spectrum/Photon exception in operator-visible logs.
+                if "photon-sidecar: handler error:" in text:
+                    logger.warning("[photon-sidecar] %s", text)
+                else:
+                    logger.info("[photon-sidecar] %s", text)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("[photon-sidecar] supervisor exited: %s", e)
         if self._inbound_running:

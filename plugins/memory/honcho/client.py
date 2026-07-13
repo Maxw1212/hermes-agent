@@ -330,6 +330,9 @@ class HonchoClientConfig:
     # Toggles
     enabled: bool = False
     save_messages: bool = True
+    # Keep Hermes-generated process/tool envelopes out of Honcho observations.
+    # Defaults on; users can opt back into the legacy raw-ingestion behavior.
+    filter_operational_messages: bool = True
     # Write frequency: "async" (background thread), "turn" (sync per turn),
     # "session" (flush on session end), or int (every N turns)
     write_frequency: str | int = "async"
@@ -563,6 +566,11 @@ class HonchoClientConfig:
             ),
             enabled=enabled,
             save_messages=save_messages,
+            filter_operational_messages=_resolve_bool(
+                host_block.get("filterOperationalMessages"),
+                raw.get("filterOperationalMessages"),
+                default=True,
+            ),
             write_frequency=write_frequency,
             context_tokens=_parse_context_tokens(
                 host_block.get("contextTokens"),

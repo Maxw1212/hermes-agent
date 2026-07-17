@@ -32,6 +32,15 @@ RUN apt-get update \
 WORKDIR /workspace
 COPY . /workspace
 
+# The source context intentionally excludes the host checkout's .git metadata.
+# Recreate a disposable repository so the canonical runner can precompile its
+# tracked Python files and tests that exercise Git see a real work tree.
+RUN git init --initial-branch=main \
+    && git config user.name "Hermes Test Harness" \
+    && git config user.email "hermes-test@example.invalid" \
+    && git add -A \
+    && git commit -m "test snapshot"
+
 # Dependency acquisition is intentionally confined to image setup. The test
 # container is later run with --network none.
 RUN uv sync --all-extras --dev --locked \

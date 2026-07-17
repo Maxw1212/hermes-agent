@@ -15,6 +15,7 @@ import logging
 import os
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -23,6 +24,16 @@ from agent.i18n import t
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
+
+
+def _format_event_time(ts: int) -> str:
+    """Render an event time in the configured user timezone with its label."""
+    try:
+        from hermes_time import get_timezone
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(get_timezone())
+    except Exception:
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone()
+    return dt.strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 
 def _resolve_auto_decompose_settings(
@@ -165,7 +176,7 @@ class GatewayKanbanWatchersMixin:
 
         # "status" covers dashboard drag-drop and `_set_status_direct()`
         # writes — surface those transitions to subscribers too.
-        TERMINAL_KINDS = ("completed", "blocked", "protocol_violation", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked")
+        TERMINAL_KINDS = ("completed", "blocked", "protocol_violation", "gave_up", "crashed", "timed_out", "reclaimed", "status", "archived", "unblocked")
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -405,6 +416,11 @@ class GatewayKanbanWatchersMixin:
                                 f"⏱ {board_tag}{tag}Kanban {sub['task_id']} timed out "
                                 f"(max_runtime={limit}s); will retry"
                             )
+                        elif kind == "reclaimed":
+                            msg = (
+                                f"♻ {board_tag}{tag}Kanban {sub['task_id']} reclaimed "
+                                "a stale worker run; card returned to the queue"
+                            )
                         elif kind == "status":
                             new_status = ""
                             if ev.payload and ev.payload.get("status"):
@@ -419,6 +435,7 @@ class GatewayKanbanWatchersMixin:
                             # internal transition. They are also excluded from
                             # _WAKE_KINDS below, so they never wake the creator.
                             continue
+                        msg += f"\nTime: {_format_event_time(ev.created_at)}"
                         metadata: dict[str, Any] = {}
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
@@ -460,6 +477,10 @@ class GatewayKanbanWatchersMixin:
                             # Reset the failure counter on success.
                             sub_fail_counts.pop(sub_key, None)
                         except Exception as exc:
+                            await asyncio.to_thread(
+                                self._kanban_record_delivery,
+                                sub, [ev.id], False, str(exc), board_slug,
+                            )
                             fails = sub_fail_counts.get(sub_key, 0) + 1
                             sub_fail_counts[sub_key] = fails
                             logger.warning(
@@ -489,9 +510,16 @@ class GatewayKanbanWatchersMixin:
                             # dropping the subscription is the terminal action.
                             break
                     else:
-                        # All events delivered; advance cursor. The cursor
-                        # is the dedup mechanism — it prevents re-delivery
-                        # of the same event on subsequent ticks.
+                        # All events delivered; persist one acknowledgement per
+                        # semantic event, then advance the dedup cursor.
+                        await asyncio.to_thread(
+                            self._kanban_record_delivery,
+                            sub,
+                            [event.id for event in d["events"]],
+                            True,
+                            None,
+                            board_slug,
+                        )
                         await asyncio.to_thread(
                             self._kanban_advance, sub, d["cursor"], board_slug,
                         )
@@ -642,6 +670,31 @@ class GatewayKanbanWatchersMixin:
                 thread_id=sub.get("thread_id") or "",
                 claimed_cursor=claimed_cursor,
                 old_cursor=old_cursor,
+            )
+        finally:
+            conn.close()
+
+    def _kanban_record_delivery(
+        self,
+        sub: dict,
+        event_ids: list[int],
+        delivered: bool,
+        error: Optional[str],
+        board: Optional[str] = None,
+    ) -> None:
+        """Persist one acknowledgement row per attempted terminal event."""
+        from hermes_cli import kanban_db as _kb
+        conn = _kb.connect(board=board)
+        try:
+            _kb.record_notify_delivery(
+                conn,
+                task_id=sub["task_id"],
+                event_ids=event_ids,
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                delivered=delivered,
+                error=error,
             )
         finally:
             conn.close()

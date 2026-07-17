@@ -1000,9 +1000,48 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_runtime_integrity(task, events, runs, now_ts, config):
+    """Surface live-worker reclaim deferrals and notifier send failures."""
+    out = []
+    deferred = [ev for ev in events if _event_kind(ev) == "reclaim_deferred"]
+    if deferred:
+        ev = deferred[-1]
+        out.append(Diagnostic(
+            kind="orphan_worker_process",
+            severity="critical",
+            title="Worker process survived termination",
+            detail="A reclaim/block/timeout was deferred because the host-local worker PID remained alive.",
+            first_seen_at=_event_ts(deferred[0]),
+            last_seen_at=_event_ts(ev),
+            count=len(deferred),
+            actions=_generic_recovery_actions(task, running=True),
+            data=_parse_payload(ev),
+        ))
+    failed = [ev for ev in events if _event_kind(ev) == "notification_delivery_failed"]
+    delivered_ids = {
+        _parse_payload(ev).get("event_id")
+        for ev in events if _event_kind(ev) == "notification_delivered"
+    }
+    active = [ev for ev in failed if _parse_payload(ev).get("event_id") not in delivered_ids]
+    if active:
+        ev = active[-1]
+        out.append(Diagnostic(
+            kind="notification_delivery_failed",
+            severity="error",
+            title="Task notification delivery is failing",
+            detail="A terminal task event has no successful platform delivery acknowledgement.",
+            first_seen_at=_event_ts(active[0]),
+            last_seen_at=_event_ts(ev),
+            count=len(active),
+            data=_parse_payload(ev),
+        ))
+    return out
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
+    _rule_runtime_integrity,
     _rule_hallucinated_cards,
     _rule_triage_aux_unavailable,
     _rule_prose_phantom_refs,
@@ -1017,6 +1056,8 @@ _RULES: list[RuleFn] = [
 # Known kinds (for the UI's filter / legend / i18n keys). Update when
 # rules are added.
 DIAGNOSTIC_KINDS = (
+    "orphan_worker_process",
+    "notification_delivery_failed",
     "hallucinated_cards",
     "triage_aux_unavailable",
     "prose_phantom_refs",

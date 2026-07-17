@@ -628,10 +628,10 @@ def run_conversation(
     failed = False
     # Bound deterministic outer-loop failures.  Tool guardrails cannot see
     # exceptions raised before tool dispatch (for example malformed provider
-    # message content), while normal activity heartbeats can make such a loop
-    # look healthy to the dispatcher.  Three equivalent exceptions is enough
-    # evidence that another API retry cannot make progress.
-    equivalent_outer_error_guard = EquivalentErrorGuard(limit=3)
+    # message content). Activity heartbeats must not make such a loop look
+    # healthy to the dispatcher. Two equivalent exceptions are enough evidence
+    # that another API retry cannot make progress.
+    equivalent_outer_error_guard = EquivalentErrorGuard(limit=2)
     codex_ack_continuations = 0
     length_continue_retries = 0
     truncated_tool_call_retries = 0
@@ -4925,6 +4925,19 @@ def run_conversation(
                 # earlier pre-dispatch failure streak.
                 equivalent_outer_error_guard.reset()
 
+                # A dispatcher worker must stop immediately after its own
+                # terminal lifecycle tool succeeds. Continuing the model loop
+                # after kanban_complete/kanban_block allowed a stale process to
+                # comment or mutate after the run was closed.
+                terminal_transition = getattr(agent, "_kanban_terminal_transition", None)
+                if terminal_transition:
+                    final_response = (
+                        f"Kanban task entered terminal state via {terminal_transition}; "
+                        "worker stopped."
+                    )
+                    _turn_exit_reason = "kanban_terminal_transition"
+                    break
+
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
                     _turn_exit_reason = "guardrail_halt"
@@ -5553,7 +5566,7 @@ def run_conversation(
                     f"count={equivalent_outer_error_guard.count}, signature={error_signature[:120]})"
                 )
                 final_response = (
-                    "Stopped after 3 equivalent runtime errors with no material "
+                    "Stopped after 2 equivalent runtime errors with no material "
                     f"progress: {str(e)}"
                 )
                 messages.append({"role": "assistant", "content": final_response})

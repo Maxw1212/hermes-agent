@@ -164,6 +164,31 @@ def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
     return None
 
 
+def _enforce_active_worker_run() -> Optional[str]:
+    """Reject writes from a dispatcher worker after its run became terminal."""
+    tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not tid:
+        return None
+    run_id = _worker_run_id(tid)
+    try:
+        kb, conn = _connect()
+        try:
+            task = kb.get_task(conn, tid)
+            if (
+                task is None
+                or task.status != "running"
+                or (run_id is not None and task.current_run_id != run_id)
+            ):
+                return tool_error(
+                    f"worker run is no longer active for {tid}; refusing stale write"
+                )
+        finally:
+            conn.close()
+    except Exception as exc:
+        return tool_error(f"could not verify active worker run for {tid}: {exc}")
+    return None
+
+
 def _connect(board: Optional[str] = None):
     """Import + connect lazily so the module imports cleanly in non-kanban
     contexts (e.g. test rigs that import every tool module).
@@ -809,6 +834,9 @@ def _handle_comment(args: dict, **kw) -> str:
             "task_id is required (use the current task id if that's what "
             "you mean — pulls from env but kept explicit here)"
         )
+    active_err = _enforce_active_worker_run()
+    if active_err:
+        return active_err
     body = args.get("body")
     if not body or not str(body).strip():
         return tool_error("body is required")

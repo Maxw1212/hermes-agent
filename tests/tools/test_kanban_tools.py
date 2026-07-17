@@ -951,6 +951,21 @@ def test_comment_rejects_empty_body(worker_env):
     assert json.loads(out).get("error")
 
 
+def test_comment_rejects_stale_worker_after_terminal_transition(worker_env):
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        assert kb.block_task(conn, worker_env, reason="stop", expected_run_id=None)
+    finally:
+        conn.close()
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_comment({
+        "task_id": worker_env,
+        "body": "stale post-terminal write",
+    }))
+    assert "no longer active" in out["error"]
+
+
 def test_comment_ignores_caller_supplied_author(worker_env):
     """``args["author"]`` is no longer honored — the author is always
     derived from ``HERMES_PROFILE`` so a worker can't forge a comment

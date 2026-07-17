@@ -3886,6 +3886,12 @@ def reclaim_task(
     termination = _terminate_reclaimed_worker(
         row["worker_pid"], prev_lock, signal_fn=signal_fn,
     )
+    if _worker_survived_termination(termination):
+        _defer_reclaim_for_live_worker(
+            conn, task_id, prev_lock, int(time.time()), termination,
+            reason="manual_reclaim_worker_alive",
+        )
+        return False
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
@@ -4912,6 +4918,29 @@ def block_task(
         raise ValueError(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
+
+    # Operator/dashboard blocks do not carry a worker run id. If they target a
+    # live host-local worker, reap it before releasing the claim; otherwise a
+    # blocked card can retain an orphan process that continues mutating state.
+    # Worker-initiated block calls carry expected_run_id and must not kill
+    # themselves mid-tool-call; the agent loop exits immediately after success.
+    if expected_run_id is None:
+        live_row = conn.execute(
+            "SELECT status, claim_lock, worker_pid FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if (
+            live_row
+            and live_row["status"] == "running"
+            and live_row["worker_pid"]
+            and int(live_row["worker_pid"]) != os.getpid()
+        ):
+            termination = _terminate_reclaimed_worker(
+                live_row["worker_pid"], live_row["claim_lock"]
+            )
+            if _worker_survived_termination(termination):
+                return False
+
     routed_to = "blocked"
     recurrences = 0
     with write_txn(conn):
@@ -6498,6 +6527,20 @@ def enforce_max_runtime(
                     killed = True
                 except (ProcessLookupError, OSError):
                     pass
+
+        if _pid_alive(pid):
+            termination = {
+                "prev_pid": pid,
+                "host_local": True,
+                "termination_attempted": True,
+                "terminated": False,
+                "sigkill": killed,
+            }
+            _defer_reclaim_for_live_worker(
+                conn, tid, row["claim_lock"], now, termination,
+                reason="max_runtime_worker_alive",
+            )
+            continue
 
         with write_txn(conn):
             cur = conn.execute(
@@ -9113,13 +9156,28 @@ def claim_unseen_events_for_sub(
         )
         if not events:
             return old_cursor, old_cursor, []
+
+        # Claim at most one user-visible delivery group. This prevents a send
+        # failure on event N from rewinding and duplicating already-delivered
+        # events 1..N-1. The only multi-event group is the atomic
+        # protocol_violation+gave_up pair, which intentionally produces one
+        # coalesced Telegram message.
+        claimed_events = events[:1]
+        if (
+            claimed_events[0].kind == "protocol_violation"
+            and len(events) > 1
+            and events[1].kind == "gave_up"
+            and events[1].run_id == claimed_events[0].run_id
+        ):
+            claimed_events.append(events[1])
+        new_cursor = claimed_events[-1].id
         conn.execute(
             "UPDATE kanban_notify_subs SET last_event_id = ? "
             "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
             "AND last_event_id = ?",
             (int(new_cursor), task_id, platform, chat_id, thread_id or "", int(old_cursor)),
         )
-        return old_cursor, new_cursor, events
+        return old_cursor, new_cursor, claimed_events
 
 
 def advance_notify_cursor(
@@ -9166,6 +9224,32 @@ def rewind_notify_cursor(
             ),
         )
     return cur.rowcount > 0
+
+
+def record_notify_delivery(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    event_ids: Iterable[int],
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    delivered: bool,
+    error: Optional[str] = None,
+) -> None:
+    """Append durable, non-recursive acknowledgement rows for notifier sends."""
+    kind = "notification_delivered" if delivered else "notification_delivery_failed"
+    with write_txn(conn):
+        for event_id in event_ids:
+            payload = {
+                "event_id": int(event_id),
+                "platform": platform,
+                "chat_id_fingerprint": hashlib.sha256(str(chat_id).encode()).hexdigest()[:12],
+                "thread_id": thread_id or "",
+            }
+            if error:
+                payload["error"] = str(error)[:200]
+            _append_event(conn, task_id, kind, payload)
 
 
 # ---------------------------------------------------------------------------

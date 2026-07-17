@@ -901,6 +901,17 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 result_preview = _err_text[:200] if len(_err_text) > 200 else _err_text
                 logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, result_preview)
 
+            if (
+                not blocked
+                and not is_error
+                and function_name in {"kanban_complete", "kanban_block"}
+                and os.environ.get("HERMES_KANBAN_TASK")
+            ):
+                # Conversation loop consumes this immediately after the tool
+                # batch. It is agent-local so concurrent sessions cannot halt
+                # one another.
+                agent._kanban_terminal_transition = function_name
+
             # Track file-mutation outcome for the turn-end verifier.
             # `blocked` calls never actually ran — don't let a guardrail
             # block count as either a failure or a success.

@@ -15,7 +15,7 @@ def test_strip_think_blocks_normalizes_list_valued_codex_content():
 
 
 def test_equivalent_runtime_errors_trip_despite_fresh_heartbeats():
-    guard = EquivalentErrorGuard(limit=3)
+    guard = EquivalentErrorGuard(limit=2)
     heartbeats = []
 
     for attempt in range(1, 40):
@@ -24,8 +24,8 @@ def test_equivalent_runtime_errors_trip_despite_fresh_heartbeats():
         if tripped:
             break
 
-    assert len(heartbeats) == 3
-    assert guard.count == 3
+    assert len(heartbeats) == 2
+    assert guard.count == 2
     assert guard.signature == "TypeError:expected string or bytes-like object, got 'list'"
 
 

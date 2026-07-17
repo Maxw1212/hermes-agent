@@ -6117,7 +6117,13 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
             _recent_worker_exits.pop(_pid, None)
 
 
-def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
+def _classify_worker_exit(
+    pid: int,
+    *,
+    task_id: Optional[str] = None,
+    run_id: Optional[int] = None,
+    board: Optional[str] = None,
+) -> "tuple[str, Optional[int]]":
     """Classify a recently-reaped worker by pid.
 
     Returns ``(kind, code)`` where ``kind`` is one of:
@@ -6141,6 +6147,11 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
     ``nonzero_exit``) or the signal number (for ``signaled``), or ``None``
     for ``unknown``.
     """
+    if task_id and run_id is not None:
+        systemd_exit = _read_systemd_worker_exit(task_id, run_id, board=board)
+        if systemd_exit is not None:
+            return systemd_exit
+
     entry = _recent_worker_exits.get(int(pid))
     if entry is None:
         return ("unknown", None)
@@ -6789,7 +6800,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # (task_id, pid, claimer, protocol_violation, error_text)
     with write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
+            "SELECT id, worker_pid, claim_lock, started_at, current_run_id FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
@@ -6810,7 +6821,11 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 continue
 
             pid = int(row["worker_pid"])
-            kind, code = _classify_worker_exit(pid)
+            kind, code = _classify_worker_exit(
+                pid,
+                task_id=row["id"],
+                run_id=row["current_run_id"],
+            )
             rate_limited_exit = False
             if kind == "clean_exit":
                 # Worker subprocess returned 0 but its task is still
@@ -8132,6 +8147,221 @@ def _worker_terminal_timeout_env(
     return str(desired)
 
 
+_SYSTEMD_WORKER_DEFAULT_MEMORY_HIGH = "1100M"
+_SYSTEMD_WORKER_DEFAULT_MEMORY_MAX = "1500M"
+_SYSTEMD_WORKER_DEFAULT_MEMORY_SWAP_MAX = "512M"
+_SYSTEMD_WORKER_DEFAULT_TASKS_MAX = 192
+_SYSTEMD_WORKER_DEFAULT_RUNTIME_MAX_SECONDS = 4 * 60 * 60
+
+
+def _systemd_worker_identity(
+    task_id: str,
+    run_id: Optional[int],
+    *,
+    board: Optional[str] = None,
+) -> tuple[str, Path]:
+    """Return the deterministic transient unit name and durable exit path."""
+    slug = _normalize_board_slug(board) or get_current_board()
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "-", task_id)[:80] or "worker"
+    identity = f"{slug}:{task_id}:{run_id if run_id is not None else 0}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+    unit = f"hermes-kanban-{safe_task}-r{run_id or 0}-{digest}.service"
+    status_dir = worker_logs_dir(board=slug) / ".systemd"
+    return unit, status_dir / f"{unit}.exit"
+
+
+def _read_systemd_worker_exit(
+    task_id: str,
+    run_id: int,
+    *,
+    board: Optional[str] = None,
+) -> Optional[tuple[str, Optional[int]]]:
+    """Read and consume the ExecStopPost status of a transient worker unit."""
+    unit, status_path = _systemd_worker_identity(task_id, run_id, board=board)
+    try:
+        raw = status_path.read_text(encoding="utf-8").strip().split()
+    except (FileNotFoundError, OSError):
+        return None
+    if len(raw) < 3:
+        return None
+
+    _result, exit_code, exit_status = raw[0], raw[1], raw[2]
+    try:
+        code = int(exit_status)
+    except (TypeError, ValueError):
+        code = None
+        if exit_code in {"killed", "dumped"}:
+            try:
+                import signal
+
+                code = int(getattr(signal, f"SIG{exit_status}"))
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+    try:
+        status_path.unlink()
+    except OSError:
+        pass
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        subprocess.run(
+            [systemctl, "reset-failed", unit],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    if exit_code == "exited" and code == 0:
+        return ("clean_exit", 0)
+    if exit_code == "exited" and code == KANBAN_RATE_LIMIT_EXIT_CODE:
+        return ("rate_limited", code)
+    if exit_code == "exited":
+        return ("nonzero_exit", code)
+    if exit_code in {"killed", "dumped"}:
+        return ("signaled", code)
+    return ("unknown", code)
+
+
+def _systemd_worker_config(
+    task: Task,
+    *,
+    kanban_cfg: Optional[dict] = None,
+) -> Optional[dict[str, Any]]:
+    """Resolve explicit systemd worker isolation settings from config.yaml."""
+    if kanban_cfg is None:
+        try:
+            from hermes_cli.config import load_config
+
+            kanban_cfg = (load_config().get("kanban") or {})
+        except Exception:
+            kanban_cfg = {}
+    cfg = kanban_cfg or {}
+    if str(cfg.get("worker_isolation", "")).strip().lower() != "systemd":
+        return None
+    runtime = task.max_runtime_seconds or _positive_int(
+        cfg.get("worker_runtime_max_seconds"),
+        _SYSTEMD_WORKER_DEFAULT_RUNTIME_MAX_SECONDS,
+    )
+    return {
+        "slice": str(cfg.get("worker_slice") or "hermes-workers.slice"),
+        "memory_high": str(
+            cfg.get("worker_memory_high") or _SYSTEMD_WORKER_DEFAULT_MEMORY_HIGH
+        ),
+        "memory_max": str(
+            cfg.get("worker_memory_max") or _SYSTEMD_WORKER_DEFAULT_MEMORY_MAX
+        ),
+        "memory_swap_max": str(
+            cfg.get("worker_memory_swap_max")
+            or _SYSTEMD_WORKER_DEFAULT_MEMORY_SWAP_MAX
+        ),
+        "tasks_max": _positive_int(
+            cfg.get("worker_tasks_max"), _SYSTEMD_WORKER_DEFAULT_TASKS_MAX
+        ),
+        "runtime_max_seconds": _positive_int(
+            runtime, _SYSTEMD_WORKER_DEFAULT_RUNTIME_MAX_SECONDS
+        ),
+    }
+
+
+def _spawn_systemd_worker(
+    task: Task,
+    cmd: list[str],
+    env: dict[str, str],
+    workspace: str,
+    log_path: Path,
+    isolation: dict[str, Any],
+    *,
+    board: Optional[str] = None,
+) -> int:
+    """Launch a worker as an independent transient service and return MainPID."""
+    if not sys.platform.startswith("linux") or not os.path.isdir("/run/systemd/system"):
+        raise RuntimeError("kanban worker_isolation=systemd requires Linux systemd")
+    systemd_run = shutil.which("systemd-run")
+    systemctl = shutil.which("systemctl")
+    if not systemd_run or not systemctl:
+        raise RuntimeError("kanban worker_isolation=systemd requires systemd-run and systemctl")
+
+    unit, status_path = _systemd_worker_identity(
+        task.id, task.current_run_id, board=board
+    )
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        status_path.parent.chmod(0o700)
+    except OSError:
+        pass
+    try:
+        status_path.unlink()
+    except FileNotFoundError:
+        pass
+
+    # ExecStopPost receives SERVICE_RESULT/EXIT_CODE/EXIT_STATUS from systemd.
+    # It records the real exit semantics outside the gateway process, so a
+    # gateway restart cannot erase the status before the next dispatch tick.
+    exit_writer = (
+        "ExecStopPost=/bin/sh -c 'umask 077; "
+        "tmp=\"$1.tmp\"; printf \"%s %s %s\\n\" "
+        "\"$SERVICE_RESULT\" \"$EXIT_CODE\" \"$EXIT_STATUS\" > \"$tmp\"; "
+        "mv -f \"$tmp\" \"$1\"' _ "
+        + str(status_path)
+    )
+    argv = [
+        systemd_run,
+        "--quiet",
+        "--service-type=exec",
+        "--expand-environment=no",
+        f"--unit={unit}",
+        f"--slice={isolation['slice']}",
+        "--property=KillMode=control-group",
+        f"--property=MemoryHigh={isolation['memory_high']}",
+        f"--property=MemoryMax={isolation['memory_max']}",
+        f"--property=MemorySwapMax={isolation['memory_swap_max']}",
+        f"--property=TasksMax={isolation['tasks_max']}",
+        f"--property=RuntimeMaxSec={isolation['runtime_max_seconds']}",
+        f"--property=StandardOutput=append:{log_path}",
+        f"--property=StandardError=append:{log_path}",
+        f"--property={exit_writer}",
+    ]
+    if workspace and os.path.isdir(workspace):
+        argv.append(f"--working-directory={workspace}")
+    # Values stay out of argv and logs: systemd-run copies each named value
+    # from its own child environment into the transient unit.
+    for name in sorted(env):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+            argv.append(f"--setenv={name}")
+    argv.extend(["--", *cmd])
+
+    launched = subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if launched.returncode != 0:
+        detail = (launched.stderr or launched.stdout or "unknown systemd error").strip()
+        raise RuntimeError(f"failed to launch isolated kanban worker: {detail}")
+
+    shown = subprocess.run(
+        [systemctl, "show", unit, "--property=MainPID", "--value", "--no-pager"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    try:
+        pid = int((shown.stdout or "").strip())
+    except ValueError:
+        pid = 0
+    if shown.returncode != 0 or pid <= 0:
+        detail = (shown.stderr or shown.stdout or "MainPID unavailable").strip()
+        raise RuntimeError(f"isolated kanban worker started without a MainPID: {detail}")
+    return pid
+
+
 def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[str]]:
     """Return the assigned profile's effective CLI toolsets for a worker.
 
@@ -8327,6 +8557,18 @@ def _default_spawn(
     log_path = log_dir / f"{task.id}.log"
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
+
+    isolation = _systemd_worker_config(task)
+    if isolation is not None:
+        return _spawn_systemd_worker(
+            task,
+            cmd,
+            env,
+            workspace,
+            log_path,
+            isolation,
+            board=board,
+        )
 
     # Use 'a' so a re-run on unblock appends rather than overwrites.
     log_f = open(log_path, "ab")

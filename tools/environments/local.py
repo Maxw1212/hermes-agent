@@ -1376,7 +1376,9 @@ class LocalEnvironment(BaseEnvironment):
             if init_files:
                 cmd_string = _prepend_shell_init(cmd_string, init_files)
         args = [bash, "-l", "-c", cmd_string] if login else [bash, "-c", cmd_string]
-        args = _isolate_gateway_command(args)
+        # Heavy work is routed to hermes-mini or launched explicitly in
+        # hermes-workers.slice. A gateway child cannot self-migrate into
+        # a sibling scope, so automatic scope wrapping is disabled.
         run_env = _make_run_env(self.env)
 
         # Recover when the cwd has been deleted out from under us — usually by

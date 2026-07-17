@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+DOCKERFILE="$SCRIPT_DIR/full-suite/Dockerfile"
 SHA=$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)
 IMAGE=${HERMES_FULL_SUITE_IMAGE:-hermes-agent-full-suite:$SHA}
 EVIDENCE=${HERMES_FULL_SUITE_EVIDENCE:-$REPO_ROOT/full-suite-evidence/$SHA}
@@ -16,7 +17,7 @@ printf 'image=%s\ngit_sha=%s\njobs=%s\n' \
   > "$EVIDENCE/invocation.txt"
 
 docker build \
-  --file "$SCRIPT_DIR/Dockerfile" \
+  --file "$DOCKERFILE" \
   --build-arg "SOURCE_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)" \
   --tag "$IMAGE" \
   "$REPO_ROOT" \

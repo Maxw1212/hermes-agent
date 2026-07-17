@@ -34,6 +34,7 @@ from agent.error_classifier import FailoverReason, classify_api_error
 from agent.iteration_budget import IterationBudget
 from agent.turn_context import build_turn_context
 from agent.turn_retry_state import TurnRetryState
+from agent.runtime_progress import EquivalentErrorGuard
 from agent.memory_manager import build_memory_context_block
 from agent.message_sanitization import (
     close_interrupted_tool_sequence,
@@ -625,6 +626,12 @@ def run_conversation(
     final_response = None
     interrupted = False
     failed = False
+    # Bound deterministic outer-loop failures.  Tool guardrails cannot see
+    # exceptions raised before tool dispatch (for example malformed provider
+    # message content), while normal activity heartbeats can make such a loop
+    # look healthy to the dispatcher.  Three equivalent exceptions is enough
+    # evidence that another API retry cannot make progress.
+    equivalent_outer_error_guard = EquivalentErrorGuard(limit=3)
     codex_ack_continuations = 0
     length_continue_retries = 0
     truncated_tool_call_retries = 0
@@ -4913,6 +4920,11 @@ def run_conversation(
 
                 agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
 
+                # A completed tool round is material progress. Distant errors
+                # after a successful side effect must not be combined with an
+                # earlier pre-dispatch failure streak.
+                equivalent_outer_error_guard.reset()
+
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
                     _turn_exit_reason = "guardrail_halt"
@@ -5532,6 +5544,25 @@ def run_conversation(
             # recover the call site.  logger.exception() includes the
             # traceback automatically and emits at ERROR.
             logger.exception("Outer loop error in API call #%d", api_call_count)
+
+            if equivalent_outer_error_guard.record(e):
+                error_signature = equivalent_outer_error_guard.signature or type(e).__name__
+                failed = True
+                _turn_exit_reason = (
+                    "equivalent_outer_error_limit("
+                    f"count={equivalent_outer_error_guard.count}, signature={error_signature[:120]})"
+                )
+                final_response = (
+                    "Stopped after 3 equivalent runtime errors with no material "
+                    f"progress: {str(e)}"
+                )
+                messages.append({"role": "assistant", "content": final_response})
+                logger.error(
+                    "Equivalent outer-loop error limit reached after %d attempts: %s",
+                    equivalent_outer_error_guard.count,
+                    error_signature,
+                )
+                break
             
             # If an assistant message with tool_calls was already appended,
             # the API expects a role="tool" result for every tool_call_id.

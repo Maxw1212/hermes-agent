@@ -6689,19 +6689,13 @@ def _error_fingerprint(error_text: str) -> str:
     return fp.lower().strip()
 
 
-# Empirically ~96% of "clean exit without a terminal tool call" tasks complete
-# on a later run (a goal-mode finalize nudge, or the model simply emitting the
-# tool call next time), so a protocol violation is NOT deterministic — give it a
-# bounded retry before the breaker trips instead of blocking on the first hit.
-#
-# The budget is a violation-only STREAK, not a share of the unified
-# ``consecutive_failures`` counter: it counts consecutive clean-exit protocol
-# violations (derived from run history by ``_protocol_violation_streak``), so
-# earlier timeouts / nonzero exits neither consume nor extend it, and a
-# below-budget violation does not tick the unified counter either. A per-task
-# ``max_retries`` overrides this bound — the same "task override wins"
-# precedence ``_record_task_failure`` documents for every other failure kind.
-_PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
+# A clean process exit while the card is still running is deterministic
+# lifecycle failure, not evidence that the task itself needs to run again.
+# Retrying can duplicate external writes and silently re-execute completed
+# artifact work. The reaper therefore blocks on the first violation and emits
+# a dedicated terminal event for the notifier. This constant remains for API
+# compatibility with older extensions, but the lifecycle policy is strict.
+_PROTOCOL_VIOLATION_FAILURE_LIMIT = 1
 
 # How far back to walk a task's closed runs when counting the violation
 # streak. The streak trips at a handful of violations, so anything beyond a
@@ -6924,12 +6918,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     rate_limited.append(row["id"])
                 else:
                     if protocol_violation:
-                        # Stamp the failure error now: a below-budget
-                        # violation never reaches ``_record_task_failure``
-                        # (which stamps this column for every other failure
-                        # kind), yet the board UI and the retry worker's
-                        # context still need the violation message + the
-                        # corrective guidance it carries.
+                        # Preserve corrective guidance before the lifecycle
+                        # breaker moves the card from ready to blocked below.
                         conn.execute(
                             "UPDATE tasks SET last_failure_error = ? "
                             "WHERE id = ?",
@@ -6944,18 +6934,10 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # breaker (the task transitions ready → blocked with a ``gave_up`` event
     # on top of the event we already emitted).
     #
-    # Protocol-violation crashes (clean exit, no terminal tool call) get a
-    # BOUNDED retry, not an immediate trip: empirically ~96% of these tasks
-    # complete on a later run (a goal-mode finalize nudge, or the model simply
-    # emitting kanban_complete/kanban_block next time), so blocking on the first
-    # occurrence just churned them through the respawn cycle. The retry budget
-    # is a violation-only streak (``_protocol_violation_streak``): earlier
-    # timeouts / nonzero exits neither consume nor extend it, and a
-    # below-budget violation does not tick the unified
-    # ``consecutive_failures`` counter, so the two budgets stay independent.
-    # A per-task ``max_retries`` overrides the violation bound with the same
-    # top precedence it has for every other failure kind. Systemic same-error
-    # crashes still trip immediately.
+    # A clean process exit without complete/block is a lifecycle-final
+    # protocol violation. Re-running the task can duplicate external writes,
+    # so block on the first occurrence; an operator can explicitly unblock if
+    # retrying is safe. Ordinary crashes retain their bounded retry policy.
     auto_blocked: list[str] = []
     if crash_details:
         # Fingerprint errors to detect systemic failures.
@@ -6966,32 +6948,10 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
         for tid, pid, claimer, protocol_violation, error_text in crash_details:
             if protocol_violation:
                 streak = _protocol_violation_streak(conn, tid)
-                trow = conn.execute(
-                    "SELECT max_retries FROM tasks WHERE id = ?", (tid,),
-                ).fetchone()
-                if trow is None:
-                    continue  # task deleted mid-loop
-                task_override = (
-                    trow["max_retries"] if "max_retries" in trow.keys() else None
-                )
-                violation_limit = (
-                    int(task_override)
-                    if task_override is not None
-                    else _PROTOCOL_VIOLATION_FAILURE_LIMIT
-                )
-                if streak < violation_limit:
-                    # Below budget: the task is already back at ``ready``
-                    # (respawn allowed) with ``last_failure_error`` stamped.
-                    # Deliberately no ``_record_task_failure`` call — a
-                    # below-budget violation must not consume the unified
-                    # failure budget, just as other failure kinds don't
-                    # consume this one.
-                    continue
-                # Streak reached the bound: trip the breaker. ``force_trip``
-                # skips the threshold resolution inside
-                # ``_record_task_failure`` because the decision — including
-                # the per-task ``max_retries`` override — was already made
-                # against the violation streak above.
+                # Protocol violations are lifecycle-final: do not honor retry
+                # budgets here. Re-running completed task work can duplicate
+                # external writes; operator unblock is the explicit retry gate.
+                violation_limit = 1
                 tripped = _record_task_failure(
                     conn, tid,
                     error=error_text,
@@ -7083,11 +7043,10 @@ def _record_task_failure(
     ``force_trip=True`` trips the breaker unconditionally, skipping the
     counter-vs-threshold comparison (the resolution order above is then
     only reported in the ``gave_up`` payload, not re-evaluated). Callers
-    use it when they have already applied their own bounded-retry policy
-    — e.g. the clean-exit protocol-violation streak in
-    ``detect_crashed_workers``, which resolves the per-task
-    ``max_retries`` override against the violation streak itself. The
-    failure is still counted into ``consecutive_failures``.
+    use it when a failure class has a stricter policy — e.g. a clean-exit
+    protocol violation in ``detect_crashed_workers``, which blocks before a
+    duplicate task execution can occur. The failure is still counted into
+    ``consecutive_failures``.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT

@@ -4168,6 +4168,34 @@ class TestRunConversation:
         assert result["final_response"] == "Final answer"
         assert result["completed"] is True
 
+    def test_equivalent_outer_errors_stop_after_three_without_progress(self, agent):
+        self._setup_agent(agent)
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="would have succeeded", finish_reason="stop"
+        )
+
+        with (
+            patch.object(
+                agent,
+                "_build_assistant_message",
+                side_effect=TypeError("expected string or bytes-like object, got 'list'"),
+            ) as build_message,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert build_message.call_count == 3
+        assert agent.client.chat.completions.create.call_count == 3
+        assert result["failed"] is True
+        assert result["completed"] is False
+        assert result["api_calls"] == 3
+        assert result["turn_exit_reason"].startswith("equivalent_outer_error_limit(count=3")
+        assert result["final_response"].startswith(
+            "Stopped after 3 equivalent runtime errors with no material progress"
+        )
+
     def test_codex_content_filter_incomplete_routes_to_policy_fallback(self, agent):
         self._setup_agent(agent)
         agent.api_mode = "codex_responses"

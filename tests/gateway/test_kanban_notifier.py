@@ -137,6 +137,38 @@ def test_kanban_db_path_is_test_isolated_from_real_home():
     assert kb.kanban_db_path().resolve() != production_db.resolve()
 
 
+def test_protocol_violation_delivers_once_to_telegram_topic(tmp_path, monkeypatch):
+    """Protocol violation + breaker event coalesce and cursor-dedupe."""
+    db_path = tmp_path / "protocol-notify.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="closure failure", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="telegram",
+            chat_id="-100-test",
+            thread_id="1102",
+        )
+        kb._append_event(conn, tid, kind="protocol_violation")
+        kb._append_event(conn, tid, kind="gave_up")
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert tid in adapter.sent[0]["text"]
+    assert "duplicate execution" in adapter.sent[0]["text"]
+    assert adapter.sent[0]["chat_id"] == "-100-test"
+    assert adapter.sent[0]["metadata"] == {"thread_id": "1102"}
+
+
 class FailingAdapter:
     """Adapter whose send() always raises, simulating a transient send error."""
 

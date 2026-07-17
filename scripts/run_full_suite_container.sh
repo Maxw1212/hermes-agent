@@ -15,6 +15,11 @@ mkdir -p "$EVIDENCE"
 printf 'image=%s\ngit_sha=%s\njobs=%s\n' \
   "$IMAGE" "$(git -C "$REPO_ROOT" rev-parse HEAD)" "$JOBS" \
   > "$EVIDENCE/invocation.txt"
+printf 'test_args=' >> "$EVIDENCE/invocation.txt"
+if [ "$#" -gt 0 ]; then
+  printf '%q ' "$@" >> "$EVIDENCE/invocation.txt"
+fi
+printf '\n' >> "$EVIDENCE/invocation.txt"
 
 docker build \
   --file "$DOCKERFILE" \
@@ -32,7 +37,7 @@ docker run --rm \
   --mount "type=bind,src=$EVIDENCE,dst=/evidence" \
   --env HERMES_FULL_SUITE_EVIDENCE=/evidence \
   --env HERMES_FULL_SUITE_JOBS="$JOBS" \
-  "$IMAGE"
+  "$IMAGE" "$@"
 EXIT_STATUS=$?
 set -e
 

@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+**/.venv
+venv
+**/node_modules
+node_modules
+.pytest_cache
+**/__pycache__
+*.pyc
+full-suite-evidence
+ui-tui/dist
+ui-tui/packages/hermes-ink/dist
+web/node_modules
+website/node_modules

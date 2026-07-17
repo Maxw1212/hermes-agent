@@ -43,7 +43,7 @@ if [ "$SMOKE_EXIT" -ne 0 ]; then
   printf 'xdist isolation smoke failed; full suite not started\n' > "$EVIDENCE_DIR/full-suite.log"
 else
   set +e
-  HERMES_TEST_WORKERS="$JOBS" scripts/run_tests.sh \
+  scripts/run_tests.sh -j "$JOBS" \
     > >(tee "$EVIDENCE_DIR/full-suite.log") 2>&1
   TEST_EXIT=$?
   set -e

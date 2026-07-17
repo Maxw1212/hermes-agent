@@ -4,7 +4,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SHA=$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)
 IMAGE=${HERMES_FULL_SUITE_IMAGE:-hermes-agent-full-suite:$SHA}
 EVIDENCE=${HERMES_FULL_SUITE_EVIDENCE:-$REPO_ROOT/full-suite-evidence/$SHA}

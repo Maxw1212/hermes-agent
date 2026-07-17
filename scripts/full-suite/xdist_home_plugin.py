@@ -1,19 +1,20 @@
-"""Bootstrap an isolated HERMES_HOME before pytest-xdist imports tests.
-
-Add this directory to PYTHONPATH and set HERMES_XDIST_HOME_ROOT. Python imports
-sitecustomize during interpreter startup, before pytest/plugin collection.
-"""
+"""Assign each pytest-xdist worker an isolated HERMES_HOME before collection."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+from typing import Any
 
-root = os.environ.get("HERMES_XDIST_HOME_ROOT")
-worker = os.environ.get("PYTEST_XDIST_WORKER")
 
-if root and worker:
+def pytest_configure(config: Any) -> None:
+    root = os.environ.get("HERMES_XDIST_HOME_ROOT")
+    worker_input = getattr(config, "workerinput", None) or {}
+    worker = os.environ.get("PYTEST_XDIST_WORKER") or worker_input.get("workerid")
+    if not root or not worker:
+        return
+
     home = Path(root) / worker
     home.mkdir(parents=True, exist_ok=True)
     os.environ["HERMES_HOME"] = str(home)

@@ -16,12 +16,17 @@ def _bootstrap_home(root: Path, worker: str) -> Path:
     env.update(
         {
             "HERMES_XDIST_HOME_ROOT": str(root),
-            "PYTEST_XDIST_WORKER": worker,
-            "PYTHONPATH": str(FULL_SUITE / "xdist_bootstrap"),
+            "PYTHONPATH": str(FULL_SUITE),
         }
     )
     proc = subprocess.run(
-        [sys.executable, "-c", "import os; print(os.environ['HERMES_HOME'])"],
+        [
+            sys.executable,
+            "-c",
+            "import os, types; import xdist_home_plugin as p; "
+            f"p.pytest_configure(types.SimpleNamespace(workerinput={{'workerid': {worker!r}}})); "
+            "print(os.environ['HERMES_HOME'])",
+        ],
         check=True,
         capture_output=True,
         text=True,

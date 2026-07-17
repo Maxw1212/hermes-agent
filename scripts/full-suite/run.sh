@@ -27,9 +27,9 @@ printf '%s\n' \
   > "$SMOKE"
 
 set +e
-PYTHONPATH="$REPO/scripts/full-suite/xdist_bootstrap${PYTHONPATH:+:$PYTHONPATH}" \
+PYTHONPATH="$REPO/scripts/full-suite${PYTHONPATH:+:$PYTHONPATH}" \
 HERMES_XDIST_HOME_ROOT="$XDIST_ROOT" \
-  .venv/bin/python -m pytest -q -n 2 --max-worker-restart=0 \
+  .venv/bin/python -m pytest -q -p xdist_home_plugin -n 2 --max-worker-restart=0 \
   -o 'addopts=' "$SMOKE" > "$EVIDENCE_DIR/xdist-isolation-smoke.log" 2>&1
 SMOKE_EXIT=$?
 set -e

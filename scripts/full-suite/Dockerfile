@@ -1,9 +1,11 @@
 ARG PYTHON_VERSION=3.13
+ARG UV_VERSION=0.8.22
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
 FROM python:${PYTHON_VERSION}-slim-bookworm
 
-ARG UV_VERSION=0.8.22
 ARG SOURCE_SHA=unknown
-COPY --from=ghcr.io/astral-sh/uv:${UV_VERSION} /uv /uvx /usr/local/bin/
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HERMES_TEST_SOURCE_SHA=${SOURCE_SHA} \

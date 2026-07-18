@@ -19,6 +19,7 @@ Exposes an HTTP server with endpoints:
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
 - POST /v1/runs/{run_id}/approval — resolve a pending run approval
 - POST /v1/runs/{run_id}/stop       — interrupt a running agent
+- GET/POST /api/kanban/*            — bounded Kanban board/task/run bridge
 - GET  /health                     — health check
 - GET  /health/detailed            — rich status for cross-container dashboard probing
 
@@ -93,6 +94,30 @@ from agent.redact import redact_sensitive_text
 from gateway.readiness import collect_runtime_readiness
 
 logger = logging.getLogger(__name__)
+
+
+def _kanban_home_channels() -> list[dict[str, str]]:
+    """Return configured gateway home channels without exposing credentials."""
+    try:
+        from gateway.config import load_gateway_config
+
+        config = load_gateway_config()
+    except Exception:
+        return []
+    homes: list[dict[str, str]] = []
+    for platform, platform_config in config.platforms.items():
+        home = getattr(platform_config, "home_channel", None)
+        if home is None:
+            continue
+        homes.append(
+            {
+                "platform": str(getattr(platform, "value", platform)),
+                "chat_id": str(home.chat_id),
+                "thread_id": str(home.thread_id or ""),
+                "name": str(home.name or "Home"),
+            }
+        )
+    return sorted(homes, key=lambda item: item["platform"])
 
 
 def _hermes_version() -> str:
@@ -1505,6 +1530,15 @@ class APIServerAdapter(BasePlatformAdapter):
             ("POST", "/api/jobs/{job_id}/pause", self._handle_pause_job),
             ("POST", "/api/jobs/{job_id}/resume", self._handle_resume_job),
             ("POST", "/api/jobs/{job_id}/run", self._handle_run_job),
+            ("GET", "/api/kanban/board", self._handle_kanban_board),
+            ("GET", "/api/kanban/runs", self._handle_kanban_runs),
+            ("POST", "/api/kanban/tasks", self._handle_kanban_create_task),
+            ("GET", "/api/kanban/tasks/{task_id}", self._handle_kanban_get_task),
+            ("GET", "/api/kanban/tasks/{task_id}/log", self._handle_kanban_task_log),
+            ("POST", "/api/kanban/tasks/{task_id}/comments", self._handle_kanban_add_comment),
+            ("GET", "/api/kanban/home-channels", self._handle_kanban_home_channels),
+            ("POST", "/api/kanban/tasks/{task_id}/home-subscribe/{platform}", self._handle_kanban_subscribe_home),
+            ("DELETE", "/api/kanban/tasks/{task_id}/home-subscribe/{platform}", self._handle_kanban_unsubscribe_home),
             ("POST", "/v1/runs", self._handle_runs),
             ("GET", "/v1/runs/{run_id}", self._handle_get_run),
             ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
@@ -3996,6 +4030,392 @@ class APIServerAdapter(BasePlatformAdapter):
             "object": "response",
             "deleted": True,
         })
+
+    # ------------------------------------------------------------------
+    # Hermes Kanban API (server-held Bearer key; bounded projections)
+    # ------------------------------------------------------------------
+
+    _KANBAN_TASK_LIMIT = 200
+    _KANBAN_EVENT_LIMIT = 200
+    _KANBAN_COMMENT_LIMIT = 100
+    _KANBAN_RUN_LIMIT = 100
+    _KANBAN_LOG_LIMIT = 262_144
+
+    @staticmethod
+    def _kanban_error(message: str, status: int = 400) -> "web.Response":
+        return web.json_response({"error": message}, status=status)
+
+    def _kanban_board_name(
+        self, request: "web.Request", body: Optional[dict] = None
+    ) -> tuple[Optional[str], Optional["web.Response"]]:
+        from hermes_cli import kanban_db
+
+        raw = (body or {}).get("board") or request.query.get("board") or "default"
+        try:
+            board = kanban_db._normalize_board_slug(str(raw))
+        except ValueError as exc:
+            return None, self._kanban_error(str(exc))
+        if board != kanban_db.DEFAULT_BOARD and not kanban_db.board_exists(board):
+            return None, self._kanban_error(f"board {board!r} does not exist", 404)
+        return board, None
+
+    @staticmethod
+    def _kanban_open(board: str):
+        from hermes_cli import kanban_db
+
+        kanban_db.init_db(board=board)
+        return kanban_db.connect(board=board)
+
+    @staticmethod
+    def _kanban_task_projection(task: Any, board: str) -> dict[str, Any]:
+        return {
+            "id": task.id,
+            "title": task.title,
+            "status": task.status,
+            "assignee": task.assignee,
+            "priority": task.priority,
+            "created_by": task.created_by,
+            "created_at": task.created_at,
+            "started_at": task.started_at,
+            "completed_at": task.completed_at,
+            "tenant": task.tenant,
+            "board": board,
+        }
+
+    @staticmethod
+    def _kanban_page(request: "web.Request", *, maximum: int) -> tuple[int, int]:
+        try:
+            limit = int(request.query.get("limit", maximum))
+            offset = int(request.query.get("offset", 0))
+        except (TypeError, ValueError):
+            return maximum, 0
+        return min(max(limit, 1), maximum), max(offset, 0)
+
+    async def _handle_kanban_board(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        board, board_err = self._kanban_board_name(request)
+        if board_err:
+            return board_err
+        limit, offset = self._kanban_page(request, maximum=self._KANBAN_TASK_LIMIT)
+        from hermes_cli import kanban_db
+
+        conn = self._kanban_open(board)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status != 'archived' "
+                "ORDER BY priority DESC, created_at ASC LIMIT ? OFFSET ?",
+                (limit + 1, offset),
+            ).fetchall()
+            has_more = len(rows) > limit
+            tasks = [
+                self._kanban_task_projection(kanban_db.Task.from_row(row), board)
+                for row in rows[:limit]
+            ]
+        finally:
+            conn.close()
+        return web.json_response(
+            {
+                "tasks": tasks,
+                "pagination": {"limit": limit, "offset": offset, "has_more": has_more},
+            }
+        )
+
+    async def _handle_kanban_runs(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        board, board_err = self._kanban_board_name(request)
+        if board_err:
+            return board_err
+        limit, offset = self._kanban_page(request, maximum=self._KANBAN_RUN_LIMIT)
+        conn = self._kanban_open(board)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM task_runs ORDER BY id DESC LIMIT ? OFFSET ?",
+                (limit + 1, offset),
+            ).fetchall()
+            has_more = len(rows) > limit
+            runs = [dict(row) for row in rows[:limit]]
+            for run in runs:
+                if run.get("metadata"):
+                    try:
+                        run["metadata"] = json.loads(run["metadata"])
+                    except Exception:
+                        run["metadata"] = None
+        finally:
+            conn.close()
+        return web.json_response(
+            {
+                "runs": runs,
+                "pagination": {"limit": limit, "offset": offset, "has_more": has_more},
+            }
+        )
+
+    async def _handle_kanban_create_task(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return self._kanban_error("Invalid JSON")
+        if not isinstance(body, dict):
+            return self._kanban_error("request body must be an object")
+        board, board_err = self._kanban_board_name(request, body)
+        if board_err:
+            return board_err
+        from hermes_cli import kanban_db
+
+        conn = self._kanban_open(board)
+        try:
+            task_id = kanban_db.create_task(
+                conn,
+                title=str(body.get("title") or ""),
+                body=(str(body["body"]) if body.get("body") is not None else None),
+                assignee=(str(body["assignee"]) if body.get("assignee") else None),
+                created_by=str(body.get("createdBy") or "api_server")[:100],
+                tenant=(str(body["tenant"]) if body.get("tenant") else None),
+                priority=int(body.get("priority") or 0),
+                workspace_kind=str(body.get("workspaceKind") or "scratch"),
+                workspace_path=(str(body["workspacePath"]) if body.get("workspacePath") else None),
+                idempotency_key=(str(body["idempotencyKey"]) if body.get("idempotencyKey") else None),
+                initial_status=str(body.get("initialStatus") or "running"),
+                board=board,
+            )
+            task = kanban_db.get_task(conn, task_id)
+        except (TypeError, ValueError) as exc:
+            return self._kanban_error(str(exc))
+        finally:
+            conn.close()
+        return web.json_response(
+            {"ok": True, "task": self._kanban_task_projection(task, board)}, status=201
+        )
+
+    async def _handle_kanban_get_task(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        board, board_err = self._kanban_board_name(request)
+        if board_err:
+            return board_err
+        from hermes_cli import kanban_db
+
+        task_id = request.match_info["task_id"]
+        conn = self._kanban_open(board)
+        try:
+            task = kanban_db.get_task(conn, task_id)
+            if task is None:
+                return self._kanban_error("Kanban task not found", 404)
+            comment_rows = conn.execute(
+                "SELECT id, task_id, author, body, created_at FROM task_comments "
+                "WHERE task_id=? ORDER BY id DESC LIMIT ?",
+                (task_id, self._KANBAN_COMMENT_LIMIT),
+            ).fetchall()
+            event_rows = conn.execute(
+                "SELECT id, task_id, kind, payload, created_at, run_id FROM task_events "
+                "WHERE task_id=? ORDER BY id DESC LIMIT ?",
+                (task_id, self._KANBAN_EVENT_LIMIT),
+            ).fetchall()
+            run_rows = conn.execute(
+                "SELECT * FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
+                (task_id, self._KANBAN_RUN_LIMIT),
+            ).fetchall()
+        finally:
+            conn.close()
+        events = []
+        for row in reversed(event_rows):
+            event = dict(row)
+            if event.get("payload"):
+                try:
+                    event["payload"] = json.loads(event["payload"])
+                except Exception:
+                    event["payload"] = None
+            events.append(event)
+        runs = [dict(row) for row in run_rows]
+        for run in runs:
+            if run.get("metadata"):
+                try:
+                    run["metadata"] = json.loads(run["metadata"])
+                except Exception:
+                    run["metadata"] = None
+        return web.json_response(
+            {
+                "ok": True,
+                "task": self._kanban_task_projection(task, board),
+                "comments": [dict(row) for row in reversed(comment_rows)],
+                "events": events,
+                "runs": runs,
+                "limits": {
+                    "comments": self._KANBAN_COMMENT_LIMIT,
+                    "events": self._KANBAN_EVENT_LIMIT,
+                    "runs": self._KANBAN_RUN_LIMIT,
+                },
+            }
+        )
+
+    async def _handle_kanban_task_log(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        board, board_err = self._kanban_board_name(request)
+        if board_err:
+            return board_err
+        from hermes_cli import kanban_db
+
+        task_id = request.match_info["task_id"]
+        conn = self._kanban_open(board)
+        try:
+            if kanban_db.get_task(conn, task_id) is None:
+                return self._kanban_error("Kanban task not found", 404)
+        finally:
+            conn.close()
+        raw_tail = request.query.get("tailBytes") or request.query.get("tail")
+        try:
+            tail = min(max(int(raw_tail or 65_536), 1), self._KANBAN_LOG_LIMIT)
+        except ValueError:
+            return self._kanban_error("tailBytes must be an integer")
+        log_path = kanban_db.worker_log_path(task_id, board=board)
+        size = log_path.stat().st_size if log_path.exists() else 0
+        content = kanban_db.read_worker_log(task_id, tail_bytes=tail, board=board)
+        return web.json_response(
+            {
+                "ok": True,
+                "task_id": task_id,
+                "available": content is not None,
+                "log": content or "",
+                "size_bytes": size,
+                "truncated": size > tail,
+            }
+        )
+
+    async def _handle_kanban_add_comment(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return self._kanban_error("Invalid JSON")
+        board, board_err = self._kanban_board_name(request, body)
+        if board_err:
+            return board_err
+        text = str(body.get("body") or body.get("comment") or "").strip()
+        if not text:
+            return self._kanban_error("comment body is required")
+        if len(text) > 20_000:
+            return self._kanban_error("comment body is too long")
+        from hermes_cli import kanban_db
+
+        task_id = request.match_info["task_id"]
+        conn = self._kanban_open(board)
+        try:
+            if kanban_db.get_task(conn, task_id) is None:
+                return self._kanban_error("Kanban task not found", 404)
+            comment_id = kanban_db.add_comment(
+                conn,
+                task_id,
+                author=str(body.get("author") or "api_server")[:100],
+                body=text,
+            )
+        finally:
+            conn.close()
+        return web.json_response({"ok": True, "comment_id": comment_id}, status=201)
+
+    async def _kanban_home_payload(self, board: str, task_id: Optional[str]) -> dict:
+        from hermes_cli import kanban_db
+
+        subscriptions: set[tuple[str, str, str]] = set()
+        if task_id:
+            conn = self._kanban_open(board)
+            try:
+                subscriptions = {
+                    (
+                        str(row.get("platform") or ""),
+                        str(row.get("chat_id") or ""),
+                        str(row.get("thread_id") or ""),
+                    )
+                    for row in kanban_db.list_notify_subs(conn, task_id)
+                }
+            finally:
+                conn.close()
+        homes = []
+        for home in _kanban_home_channels():
+            key = (home["platform"], home["chat_id"], home["thread_id"])
+            homes.append({**home, "subscribed": key in subscriptions})
+        return {"ok": True, "home_channels": homes}
+
+    async def _handle_kanban_home_channels(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        board, board_err = self._kanban_board_name(request)
+        if board_err:
+            return board_err
+        return web.json_response(
+            await self._kanban_home_payload(board, request.query.get("task_id"))
+        )
+
+    async def _kanban_toggle_home(
+        self, request: "web.Request", *, subscribe: bool
+    ) -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        board, board_err = self._kanban_board_name(request, body)
+        if board_err:
+            return board_err
+        platform = request.match_info["platform"].strip().lower()
+        home = next(
+            (item for item in _kanban_home_channels() if item["platform"] == platform),
+            None,
+        )
+        if home is None:
+            return self._kanban_error(f"No home channel configured for {platform!r}", 404)
+        from hermes_cli import kanban_db
+
+        task_id = request.match_info["task_id"]
+        conn = self._kanban_open(board)
+        try:
+            if kanban_db.get_task(conn, task_id) is None:
+                return self._kanban_error("Kanban task not found", 404)
+            if subscribe:
+                try:
+                    from hermes_cli.profiles import get_active_profile_name
+
+                    notifier_profile = get_active_profile_name() or "default"
+                except Exception:
+                    notifier_profile = "default"
+                kanban_db.add_notify_sub(
+                    conn,
+                    task_id=task_id,
+                    platform=platform,
+                    chat_id=home["chat_id"],
+                    thread_id=home["thread_id"] or None,
+                    notifier_profile=notifier_profile,
+                )
+            else:
+                kanban_db.remove_notify_sub(
+                    conn,
+                    task_id=task_id,
+                    platform=platform,
+                    chat_id=home["chat_id"],
+                    thread_id=home["thread_id"] or None,
+                )
+        finally:
+            conn.close()
+        return web.json_response(await self._kanban_home_payload(board, task_id))
+
+    async def _handle_kanban_subscribe_home(self, request: "web.Request") -> "web.Response":
+        return await self._kanban_toggle_home(request, subscribe=True)
+
+    async def _handle_kanban_unsubscribe_home(self, request: "web.Request") -> "web.Response":
+        return await self._kanban_toggle_home(request, subscribe=False)
 
     # ------------------------------------------------------------------
     # Cron jobs API

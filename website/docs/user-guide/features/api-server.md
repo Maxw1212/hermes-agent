@@ -329,6 +329,31 @@ Resume a previously paused job.
 
 Trigger the job to run immediately, out of schedule.
 
+## Kanban API (external operator UIs)
+
+The API server exposes an authenticated, bounded Kanban bridge for operator
+frontends such as Hermes Chat. The frontend keeps the bearer key server-side;
+browser clients should call their own authenticated backend proxy rather than
+receiving `API_SERVER_KEY` directly. These routes never expose workspace paths
+or worker-log filenames.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/kanban/board` | Paginated non-archived task projection (`limit`, `offset`, `board`) |
+| `GET` | `/api/kanban/runs` | Paginated run history (`limit`, `offset`, `board`) |
+| `POST` | `/api/kanban/tasks` | Idempotent task creation; accepts Hermes Chat's camel-case task fields |
+| `GET` | `/api/kanban/tasks/{id}` | Bounded task, comment, event, and run detail |
+| `GET` | `/api/kanban/tasks/{id}/log` | Bounded worker-log tail (`tailBytes`, maximum 256 KiB) |
+| `POST` | `/api/kanban/tasks/{id}/comments` | Add a task comment |
+| `GET` | `/api/kanban/home-channels` | List configured home channels and subscription state |
+| `POST` / `DELETE` | `/api/kanban/tasks/{id}/home-subscribe/{platform}` | Toggle the configured platform home channel |
+
+Board selection is accepted through the `board` query parameter. Creation and
+home-subscription mutations also accept `board` in their JSON body for proxy
+clients that cannot safely synthesize query strings. Board, task, event,
+comment, run, and log responses all enforce server-side collection or byte
+limits.
+
 ## Sessions API (session control over REST)
 
 External UIs can manage Hermes sessions over REST without standing up the dashboard. All endpoints are gated by `API_SERVER_KEY` and live under `/api/sessions/*`.

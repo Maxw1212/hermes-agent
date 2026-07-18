@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -35,6 +36,16 @@ from typing import Any, Callable, Iterator, Optional
 ACTIVE_STATES = frozenset({"prepared", "draining", "activating", "health_check"})
 TERMINAL_STATES = frozenset({"verified", "rolled_back", "failed"})
 VALID_STATES = ACTIVE_STATES | TERMINAL_STATES
+_TRANSITIONS = {
+    "prepared": frozenset({"prepared", "draining", "failed"}),
+    "draining": frozenset({"draining", "activating", "rolled_back", "failed"}),
+    "activating": frozenset({"activating", "health_check", "rolled_back", "failed"}),
+    "health_check": frozenset({"health_check", "verified", "rolled_back", "failed"}),
+    "verified": frozenset({"verified"}),
+    "rolled_back": frozenset({"rolled_back"}),
+    "failed": frozenset({"failed"}),
+}
+_DEPENDENCY_STATES = frozenset({"waiting", "promotion_pending", "promoted", "cancelled"})
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _WORKER_UNIT_RE = re.compile(r"(?:^|/)hermes-kanban-worker-[^/]+\.service(?:$|/)")
 _STALE_HELPER_SECONDS = 15 * 60
@@ -110,26 +121,61 @@ def load_transaction(transaction_id: str) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise GenerationSafetyError(f"cannot read generation transaction {transaction_id}: {exc}") from exc
+    return _validate_transaction(data, transaction_id)
+
+
+def _validate_transaction(data: Any, transaction_id: str) -> dict[str, Any]:
     if not isinstance(data, dict) or data.get("id") != transaction_id:
         raise GenerationSafetyError(f"malformed generation transaction {transaction_id}")
     if data.get("state") not in VALID_STATES:
         raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid state")
+    if not _COMMIT_RE.fullmatch(str(data.get("requested_source_commit") or "")):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid source evidence")
+    if not Path(str(data.get("source_path") or "")).is_absolute():
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid source path")
+    if int((data.get("old_process") or {}).get("pid") or 0) <= 0:
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid old process")
+    if not str((data.get("requesting") or {}).get("task_id") or ""):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has no requester")
+    origin = data.get("exact_origin") or {}
+    if not str(origin.get("platform") or "") or not str(origin.get("chat_id") or ""):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has no exact origin")
+    dependency = data.get("activation_dependency") or {}
+    if (
+        not str(dependency.get("board") or "")
+        or not str(dependency.get("task_id") or "")
+        or dependency.get("state") not in _DEPENDENCY_STATES
+    ):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid verifier dependency")
+    rollback = data.get("rollback_data") or {}
+    if not _COMMIT_RE.fullmatch(str(rollback.get("source_commit") or "")):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid rollback evidence")
     return data
 
 
-def list_transactions() -> list[dict[str, Any]]:
+def _scan_transaction_files() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     root = _generation_root()
     if not root.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
+        return [], []
+    valid: list[dict[str, Any]] = []
+    malformed: list[dict[str, str]] = []
     for path in sorted(root.glob("g_*.json")):
+        transaction_id = path.stem
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict) and data.get("state") in VALID_STATES:
-            out.append(data)
-    return sorted(out, key=lambda row: (int(row.get("created_at") or 0), str(row.get("id") or "")))
+            valid.append(_validate_transaction(data, transaction_id))
+        except Exception as exc:
+            malformed.append({"transaction_id": transaction_id, "error": str(exc)[:500]})
+    valid.sort(key=lambda row: (int(row.get("created_at") or 0), str(row.get("id") or "")))
+    return valid, malformed
+
+
+def list_transactions() -> list[dict[str, Any]]:
+    valid, malformed = _scan_transaction_files()
+    if malformed:
+        ids = ", ".join(item["transaction_id"] for item in malformed[:5])
+        raise GenerationSafetyError(f"malformed generation control state: {ids}")
+    return valid
 
 
 def pending_generation() -> Optional[dict[str, Any]]:
@@ -145,6 +191,35 @@ def pending_generation() -> Optional[dict[str, Any]]:
     return pending[0] if pending else None
 
 
+@contextlib.contextmanager
+def dispatch_generation_guard() -> Iterator[Optional[str]]:
+    """Serialize one complete dispatch tick against transaction preparation."""
+    with _activation_lock(blocking=False) as held:
+        if not held:
+            yield "generation-preparing"
+            return
+        try:
+            pending = pending_generation()
+        except Exception:
+            yield "generation-state-error"
+            return
+        if pending is not None:
+            yield str(pending.get("id") or "generation-active")
+            return
+        yield None
+
+
+def verifier_wait_reason(task_id: str) -> Optional[str]:
+    """Return the generation transaction keeping a verifier non-dispatchable."""
+    for tx in list_transactions():
+        dependency = tx.get("activation_dependency") or {}
+        if dependency.get("task_id") != task_id:
+            continue
+        if dependency.get("state") != "promoted":
+            return str(tx.get("id") or "generation-verifier-wait")
+    return None
+
+
 def transition_generation(
     transaction_id: str,
     state: str,
@@ -156,20 +231,26 @@ def transition_generation(
 ) -> dict[str, Any]:
     if state not in VALID_STATES:
         raise ValueError(f"invalid generation state: {state}")
-    tx = load_transaction(transaction_id)
-    tx["state"] = state
-    tx["updated_at"] = _now()
-    if result is not None:
-        tx["result"] = result
-    if helper is not None:
-        tx["helper"] = helper
-    if activation_dependency is not None:
-        tx["activation_dependency"] = activation_dependency
-    if rollback_data is not None:
-        tx["rollback_data"] = rollback_data
-    _atomic_write_json(transaction_path(transaction_id), tx)
-    return tx
-
+    with _transaction_lock(transaction_id):
+        tx = load_transaction(transaction_id)
+        current_state = tx["state"]
+        if state not in _TRANSITIONS[current_state]:
+            raise GenerationSafetyError(
+                f"illegal generation transition {current_state} -> {state} for {transaction_id}"
+            )
+        tx["state"] = state
+        tx["updated_at"] = _now()
+        if result is not None:
+            tx["result"] = result
+        if helper is not None:
+            tx["helper"] = helper
+        if rollback_data is not None:
+            tx["rollback_data"] = rollback_data
+        if activation_dependency is not None:
+            tx["activation_dependency"] = activation_dependency
+        _validate_transaction(tx, transaction_id)
+        _atomic_write_json(transaction_path(transaction_id), tx)
+        return tx
 
 def _git_output(source: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -300,6 +381,17 @@ def _normalize_origin(origin: dict[str, Any]) -> dict[str, str]:
     return normalized
 
 
+def _validate_local_health_url(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    parsed = urllib.parse.urlparse(str(value))
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise GenerationSafetyError("health URL must use HTTP on the local loopback interface")
+    if parsed.username or parsed.password or not parsed.path:
+        raise GenerationSafetyError("health URL must not contain credentials and must include a path")
+    return str(value)
+
+
 def _capture_interlocks(rollback_data: dict[str, Any]) -> dict[str, Any]:
     copied = dict(rollback_data)
     captured: list[dict[str, Any]] = []
@@ -327,6 +419,7 @@ def _capture_interlocks(rollback_data: dict[str, Any]) -> dict[str, Any]:
             "original_b64": base64.b64encode(original).decode("ascii"),
         })
     copied["interlocks"] = captured
+    copied["interlocks_armed"] = False
     return copied
 
 
@@ -397,8 +490,6 @@ def prepare_generation(
         _validate_source(source, commit)
     elif not source.is_absolute():
         source = source.resolve()
-    workers = list(worker_snapshot) if worker_snapshot is not None else snapshot_active_workers()
-    _validate_worker_snapshot(workers)
     if not requesting_task_id or not verifier_task_id or not verifier_board:
         raise GenerationSafetyError("requesting task and explicit verifier specification are required")
     rollback_commit = str((rollback_data or {}).get("source_commit") or "").strip().lower()
@@ -407,8 +498,6 @@ def prepare_generation(
     if validate_source:
         _git_output(source, "cat-file", "-e", f"{rollback_commit}^{{commit}}")
     normalized_origin = _normalize_origin(exact_origin)
-    if validate_verifier:
-        _validate_verifier_spec(verifier_board, verifier_task_id, normalized_origin)
     if int(old_pid or 0) <= 0:
         raise GenerationSafetyError("old gateway PID must be captured before activation")
     with _activation_lock(blocking=False) as held:
@@ -416,6 +505,17 @@ def prepare_generation(
             raise GenerationSafetyError("another gateway generation activation holds the global lock")
         if pending_generation() is not None:
             raise GenerationSafetyError("another gateway generation transaction is already active")
+        # Dispatch holds the same activation lock. Capture worker and verifier
+        # state only after acquiring it so no tick can spawn work between the
+        # safety snapshot and publication of the prepared transaction.
+        workers = (
+            list(worker_snapshot)
+            if worker_snapshot is not None
+            else snapshot_active_workers()
+        )
+        _validate_worker_snapshot(workers)
+        if validate_verifier:
+            _validate_verifier_spec(verifier_board, verifier_task_id, normalized_origin)
 
         now = _now()
         transaction_id = f"g_{uuid.uuid4().hex[:16]}"
@@ -437,18 +537,25 @@ def prepare_generation(
                 "task_id": verifier_task_id,
                 "state": "waiting",
             },
-            "service": {"unit": service_unit, "health_url": health_url or ""},
+            "service": {
+                "unit": service_unit,
+                "health_url": _validate_local_health_url(health_url) or "",
+            },
             "helper": None,
         }
         _atomic_write_json(transaction_path(transaction_id), tx)
     try:
         _attach_origin_and_progress(tx)
     except Exception as exc:
-        transition_generation(
+        dependency = dict(tx["activation_dependency"])
+        dependency["state"] = "cancelled"
+        terminal = transition_generation(
             transaction_id,
             "failed",
             result={"error": f"verifier handoff preparation failed: {exc}"},
+            activation_dependency=dependency,
         )
+        _record_generation_failure(terminal)
         raise GenerationSafetyError(
             f"could not arm generation verifier handoff: {exc}"
         ) from exc
@@ -483,15 +590,15 @@ def _attach_origin_and_progress(tx: dict[str, Any]) -> None:
             wait_reason = f"generation-activation:{tx['id']}"
             with kb.write_txn(conn):
                 current = kb.get_task(conn, task.id)
-                if current and current.status in {"todo", "ready"}:
+                if current and current.status in {"todo", "ready", "blocked"}:
+                    if current.status == "blocked" and current.result != wait_reason:
+                        raise GenerationSafetyError(
+                            "verifier task is blocked for a reason unrelated to this generation"
+                        )
                     conn.execute(
-                        "UPDATE tasks SET status='blocked', block_kind='dependency', result=? "
-                        "WHERE id=? AND status IN ('todo','ready')",
+                        "UPDATE tasks SET status='todo', block_kind=NULL, result=? "
+                        "WHERE id=? AND status IN ('todo','ready','blocked')",
                         (wait_reason, task.id),
-                    )
-                elif current and current.status == "blocked" and current.result != wait_reason:
-                    raise GenerationSafetyError(
-                        "verifier task is blocked for a reason unrelated to this generation"
                     )
                 if not existing:
                     kb._append_event(
@@ -559,6 +666,16 @@ def _apply_interlocks(tx: dict[str, Any]) -> None:
         _write_bytes_atomic(Path(item["path"]), str(item.get("temporary") or "").encode())
 
 
+def _set_interlocks_armed(tx: dict[str, Any], armed: bool) -> dict[str, Any]:
+    rollback_data = dict(tx.get("rollback_data") or {})
+    rollback_data["interlocks_armed"] = bool(armed)
+    return transition_generation(
+        tx["id"],
+        str(tx["state"]),
+        rollback_data=rollback_data,
+    )
+
+
 def _restore_interlocks(tx: dict[str, Any]) -> None:
     errors: list[str] = []
     for item in tx.get("rollback_data", {}).get("interlocks") or []:
@@ -621,6 +738,44 @@ def _activation_lock(*, blocking: bool) -> Iterator[bool]:
         handle.close()
 
 
+@contextlib.contextmanager
+def _transaction_lock(transaction_id: str) -> Iterator[None]:
+    """Serialize read-modify-replace updates for one durable transaction."""
+    safe_id = transaction_path(transaction_id).stem
+    root = _generation_root()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f".{safe_id}.lock"
+    handle = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
 def _systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     systemctl = shutil.which("systemctl")
     if not systemctl:
@@ -631,6 +786,7 @@ def _systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[st
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        timeout=30,
         check=False,
     )
     if check and proc.returncode != 0:
@@ -657,7 +813,27 @@ def _capture_service_pid(unit: str) -> int:
     return pid
 
 
-def _default_rollback(tx: dict[str, Any]) -> None:
+def _wait_for_rollback_runtime(
+    tx: dict[str, Any], *, timeout_seconds: float = 60.0
+) -> dict[str, Any]:
+    rollback = tx.get("rollback_data") or {}
+    expected = dict(tx)
+    expected["requested_source_commit"] = rollback["source_commit"]
+    expected["source_path"] = str(rollback.get("source_path") or tx["source_path"])
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    latest: dict[str, Any] = {"healthy": False, "error": "rollback runtime not probed"}
+    while time.monotonic() < deadline:
+        latest = probe_gateway_runtime(expected)
+        if latest.get("healthy"):
+            return latest
+        time.sleep(1.0)
+    raise GenerationActivationError(
+        "rollback command exited but previous runtime readiness was not proven: "
+        + str(latest.get("error") or "source/PID/API evidence did not match")[:500]
+    )
+
+
+def _default_rollback(tx: dict[str, Any]) -> dict[str, Any]:
     rollback = tx.get("rollback_data") or {}
     command = rollback.get("command")
     if command:
@@ -669,12 +845,16 @@ def _default_rollback(tx: dict[str, Any]) -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            timeout=120,
             check=False,
         )
         if proc.returncode != 0:
             raise GenerationActivationError((proc.stderr or proc.stdout or "rollback failed").strip())
     else:
-        _default_replace(tx)
+        raise GenerationActivationError(
+            "a real rollback command is required; restarting the current source is not rollback"
+        )
+    return _wait_for_rollback_runtime(tx)
 
 
 def write_runtime_marker(*, pid: int, source_path: Path | str, source_commit: str) -> dict[str, Any]:
@@ -721,12 +901,20 @@ def probe_gateway_runtime(tx: dict[str, Any]) -> dict[str, Any]:
     )
     health_url = str(tx.get("service", {}).get("health_url") or "").strip()
     error = ""
-    if healthy and health_url:
+    if healthy and not health_url:
+        healthy = False
+        error = "a local application health URL is required for readiness"
+    elif healthy:
         try:
             with urllib.request.urlopen(health_url, timeout=5) as response:  # noqa: S310 - operator-supplied local health URL
                 healthy = 200 <= int(response.status) < 300
                 if not healthy:
                     error = f"health URL returned HTTP {response.status}"
+                else:
+                    payload = json.loads(response.read().decode("utf-8"))
+                    healthy = isinstance(payload, dict) and payload.get("status") == "ok"
+                    if not healthy:
+                        error = "health URL did not return the Hermes status=ok contract"
         except Exception as exc:
             healthy = False
             error = f"health URL failed: {exc}"
@@ -756,6 +944,12 @@ def _cleanup_failed_units() -> None:
 def _promote_verifier(tx: dict[str, Any]) -> None:
     from hermes_cli import kanban_db as kb
 
+    if tx.get("state") != "verified" or (
+        tx.get("activation_dependency") or {}
+    ).get("state") != "promotion_pending":
+        raise GenerationActivationError(
+            "verifier promotion requires verified runtime and promotion-pending ownership"
+        )
     dep = tx["activation_dependency"]
     origin = tx["exact_origin"]
     with kb.connect_closing(board=dep["board"]) as conn:
@@ -778,16 +972,15 @@ def _promote_verifier(tx: dict[str, Any]) -> None:
         ).fetchone()
         if not existing:
             with kb.write_txn(conn):
-                if task.status == "blocked":
-                    expected = f"generation-activation:{tx['id']}"
-                    if task.result != expected:
-                        raise GenerationActivationError(
-                            "verifier task is blocked for an unrelated reason"
-                        )
-                    conn.execute(
-                        "UPDATE tasks SET status='todo', block_kind=NULL, result=NULL WHERE id=? AND status='blocked'",
-                        (task.id,),
+                expected = f"generation-activation:{tx['id']}"
+                if task.status not in {"todo", "ready"} or task.result != expected:
+                    raise GenerationActivationError(
+                        "verifier task no longer owns the transaction waiting state"
                     )
+                conn.execute(
+                    "UPDATE tasks SET status='todo', block_kind=NULL, result=NULL WHERE id=?",
+                    (task.id,),
+                )
                 kb._append_event(
                     conn,
                     task.id,
@@ -808,6 +1001,13 @@ def _record_generation_failure(tx: dict[str, Any]) -> None:
             task = kb.get_task(conn, dep["task_id"])
             if task is None:
                 return
+            expected = f"generation-activation:{tx['id']}"
+            with kb.write_txn(conn):
+                if task.status in {"todo", "ready"} and task.result == expected:
+                    conn.execute(
+                        "UPDATE tasks SET status='archived', block_kind=NULL, result=? WHERE id=?",
+                        (f"generation-cancelled:{tx['id']}", task.id),
+                    )
             existing = conn.execute(
                 "SELECT id FROM task_events WHERE task_id=? AND kind='generation_failed' "
                 "AND json_extract(payload, '$.transaction_id')=? ORDER BY id LIMIT 1",
@@ -860,10 +1060,16 @@ def _mark_verified(tx: dict[str, Any], health: dict[str, Any]) -> dict[str, Any]
             for row in tx.get("worker_snapshot") or []
         ],
     }
-    tx = transition_generation(tx["id"], "verified", result=result)
-    _promote_verifier(tx)
     dep = dict(tx["activation_dependency"])
+    dep["state"] = "promotion_pending"
+    tx = transition_generation(tx["id"], "verified", result=result, activation_dependency=dep)
+    try:
+        _promote_verifier(tx)
+    except Exception as exc:
+        result["promotion_error"] = str(exc)[:1000]
+        return transition_generation(tx["id"], "verified", result=result)
     dep["state"] = "promoted"
+    result.pop("promotion_error", None)
     tx = transition_generation(tx["id"], "verified", result=result, activation_dependency=dep)
     _cleanup_failed_units()
     return tx
@@ -874,7 +1080,7 @@ def run_activation(
     *,
     replace_fn: Callable[[dict[str, Any]], None] = _default_replace,
     health_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
-    rollback_fn: Callable[[dict[str, Any]], None] = _default_rollback,
+    rollback_fn: Callable[[dict[str, Any]], Any] = _default_rollback,
     pid_alive_fn: Callable[[int], bool] = _pid_alive,
 ) -> dict[str, Any]:
     with _activation_lock(blocking=False) as held:
@@ -888,11 +1094,13 @@ def run_activation(
         tx = load_transaction(transaction_id)
         error: Optional[Exception] = None
         rollback_error: Optional[Exception] = None
-        interlocks_applied = False
+        health_evidence: Optional[dict[str, Any]] = None
+        interlocks_armed = False
         try:
             _verify_worker_survival(tx, pid_alive_fn)
+            tx = _set_interlocks_armed(tx, True)
+            interlocks_armed = True
             _apply_interlocks(tx)
-            interlocks_applied = True
             transition_generation(transaction_id, "activating", helper=helper)
             tx = load_transaction(transaction_id)
             replace_fn(tx)
@@ -906,26 +1114,48 @@ def run_activation(
             if health.get("source_commit") != tx["requested_source_commit"]:
                 raise GenerationActivationError("new gateway loaded the wrong source commit")
             _verify_worker_survival(tx, pid_alive_fn)
-            return _mark_verified(tx, health)
+            health_evidence = health
         except Exception as exc:
             error = exc
-            try:
-                rollback_fn(load_transaction(transaction_id))
-            except Exception as exc2:
-                rollback_error = exc2
         finally:
-            if interlocks_applied:
+            if interlocks_armed:
                 try:
-                    _restore_interlocks(load_transaction(transaction_id))
+                    current = load_transaction(transaction_id)
+                    _restore_interlocks(current)
                     _systemctl("daemon-reload", check=False)
+                    _set_interlocks_armed(load_transaction(transaction_id), False)
                 except Exception as exc:
                     rollback_error = rollback_error or exc
+        if error is None and rollback_error is None and health_evidence is not None:
+            return _mark_verified(load_transaction(transaction_id), health_evidence)
+        if error is None:
+            error = GenerationActivationError("safety interlock restoration failed")
+        rollback_evidence: Any = None
+        try:
+            rollback_evidence = rollback_fn(load_transaction(transaction_id))
+        except Exception as exc:
+            rollback_error = rollback_error or exc
         message = str(error or "activation failed")
+        dependency = dict(load_transaction(transaction_id)["activation_dependency"])
+        dependency["state"] = "cancelled"
         if rollback_error is not None:
             message = f"{message}; rollback/interlock restoration failed: {rollback_error}"
-            terminal = transition_generation(transaction_id, "failed", result={"error": message, "failed_at": _now()})
+            terminal = transition_generation(
+                transaction_id,
+                "failed",
+                result={"error": message, "failed_at": _now()},
+                activation_dependency=dependency,
+            )
         else:
-            terminal = transition_generation(transaction_id, "rolled_back", result={"error": message, "rolled_back_at": _now()})
+            rollback_result = {"error": message, "rolled_back_at": _now()}
+            if isinstance(rollback_evidence, dict):
+                rollback_result["rollback_health"] = rollback_evidence
+            terminal = transition_generation(
+                transaction_id,
+                "rolled_back",
+                result=rollback_result,
+                activation_dependency=dependency,
+            )
         _record_generation_failure(terminal)
         raise GenerationActivationError(message) from error
 
@@ -936,26 +1166,118 @@ def reconcile_generation_transactions() -> list[str]:
         if not held:
             return reconciled
         for tx in list_transactions():
+            rollback = tx.get("rollback_data") or {}
+            if rollback.get("interlocks_armed"):
+                try:
+                    _restore_interlocks(tx)
+                    _systemctl("daemon-reload", check=False)
+                    tx = _set_interlocks_armed(load_transaction(tx["id"]), False)
+                except Exception:
+                    # Keep the durable armed marker so the next startup retries.
+                    continue
             dep = tx.get("activation_dependency") or {}
             if tx.get("state") in {"failed", "rolled_back"}:
                 _record_generation_failure(tx)
                 continue
             if tx.get("state") == "verified":
                 if dep.get("state") != "promoted":
-                    _promote_verifier(tx)
-                    dep = dict(dep)
-                    dep["state"] = "promoted"
-                    transition_generation(tx["id"], "verified", activation_dependency=dep)
-                    reconciled.append(tx["id"])
+                    try:
+                        _promote_verifier(tx)
+                    except Exception as exc:
+                        result = dict(tx.get("result") or {})
+                        result["promotion_error"] = str(exc)[:1000]
+                        dep = dict(dep)
+                        dep["state"] = "promotion_pending"
+                        transition_generation(
+                            tx["id"], "verified", result=result, activation_dependency=dep
+                        )
+                    else:
+                        dep = dict(dep)
+                        dep["state"] = "promoted"
+                        result = dict(tx.get("result") or {})
+                        result.pop("promotion_error", None)
+                        transition_generation(
+                            tx["id"], "verified", result=result, activation_dependency=dep
+                        )
+                        reconciled.append(tx["id"])
                 continue
-            if tx.get("state") not in {"activating", "health_check"}:
+            if tx.get("state") == "prepared" and (tx.get("helper") or {}).get("unit"):
+                # systemd-run can report a successful launch before the helper
+                # acquires the activation lock and records ``draining``.  Do
+                # not race a live unit, but terminalize a helper that died in
+                # that narrow handoff window; otherwise the prepared gate
+                # would block dispatch forever with no recovery owner.
+                unit = str(tx["helper"]["unit"])
+                active = _systemctl("is-active", unit, check=False)
+                if active.returncode == 0:
+                    continue
+                dependency = dict(dep)
+                dependency["state"] = "cancelled"
+                terminal = transition_generation(
+                    tx["id"],
+                    "failed",
+                    result={
+                        "error": "generation helper exited before claiming activation ownership",
+                        "failed_at": _now(),
+                    },
+                    activation_dependency=dependency,
+                )
+                _record_generation_failure(terminal)
+                reconciled.append(tx["id"])
                 continue
-            health = probe_gateway_runtime(tx)
+            if tx.get("state") not in {"draining", "activating", "health_check"}:
+                continue
+            health = probe_gateway_runtime(tx) if tx.get("state") in {"activating", "health_check"} else {}
             if health.get("healthy"):
                 _verify_worker_survival(tx)
                 _mark_verified(tx, health)
                 reconciled.append(tx["id"])
+                continue
+            helper_pid = int((tx.get("helper") or {}).get("pid") or 0)
+            if helper_pid > 0 and _pid_alive(helper_pid):
+                continue
+            dependency = dict(dep)
+            dependency["state"] = "cancelled"
+            error = str(health.get("error") or "activation helper exited before readiness")
+            rollback_health: Optional[dict[str, Any]] = None
+            try:
+                rollback_health = _default_rollback(tx)
+            except Exception as exc:
+                terminal = transition_generation(
+                    tx["id"],
+                    "failed",
+                    result={"error": f"{error}; startup rollback failed: {exc}", "failed_at": _now()},
+                    activation_dependency=dependency,
+                )
+            else:
+                terminal = transition_generation(
+                    tx["id"],
+                    "rolled_back",
+                    result={
+                        "error": error,
+                        "rolled_back_at": _now(),
+                        "rollback_health": rollback_health,
+                    },
+                    activation_dependency=dependency,
+                )
+            _record_generation_failure(terminal)
+            reconciled.append(tx["id"])
     return reconciled
+
+
+def _fail_pre_activation_launch(transaction_id: str, error: str) -> None:
+    tx = load_transaction(transaction_id)
+    if tx["state"] != "prepared":
+        return
+    dependency = dict(tx["activation_dependency"])
+    dependency["state"] = "cancelled"
+    terminal = transition_generation(
+        transaction_id,
+        "failed",
+        result={"error": error[:1000], "failed_at": _now()},
+        activation_dependency=dependency,
+    )
+    _record_generation_failure(terminal)
 
 
 def launch_generation_service(transaction_id: str) -> str:
@@ -983,12 +1305,37 @@ def launch_generation_service(transaction_id: str) -> str:
         if env.get(name):
             argv.append(f"--setenv={name}")
     argv.extend(["--", sys.executable, "-m", "hermes_cli.kanban_generation", "run", transaction_id])
-    proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _systemctl("stop", f"{unit}.service", check=False)
+        message = "systemd-run timed out before helper ownership was confirmed"
+        _fail_pre_activation_launch(transaction_id, message)
+        raise GenerationActivationError(message) from exc
     if proc.returncode != 0:
-        raise GenerationActivationError((proc.stderr or proc.stdout or "systemd-run failed").strip())
+        _systemctl("stop", f"{unit}.service", check=False)
+        message = (proc.stderr or proc.stdout or "systemd-run failed").strip()
+        _fail_pre_activation_launch(transaction_id, message)
+        raise GenerationActivationError(message)
     tx = load_transaction(transaction_id)
     helper = {"unit": f"{unit}.service", "launched_at": _now()}
-    transition_generation(transaction_id, tx["state"], helper=helper)
+    try:
+        transition_generation(transaction_id, tx["state"], helper=helper)
+    except Exception:
+        _systemctl("stop", f"{unit}.service", check=False)
+        _fail_pre_activation_launch(
+            transaction_id, "helper ownership could not be recorded after launch"
+        )
+        raise
     return f"{unit}.service"
 
 
@@ -1000,7 +1347,14 @@ def generation_diagnostics(*, now: Optional[int] = None) -> list[dict[str, Any]]
         marker = json.loads(_runtime_marker_path().read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         pass
-    transactions = list_transactions()
+    transactions, malformed = _scan_transaction_files()
+    for item in malformed:
+        findings.append({
+            "kind": "malformed_generation_state",
+            "severity": "critical",
+            "transaction_id": item["transaction_id"],
+            "error": item["error"],
+        })
     verified = [tx for tx in transactions if tx.get("state") == "verified"]
     latest_verified_id = verified[-1]["id"] if verified else None
     for tx in transactions:
@@ -1009,6 +1363,18 @@ def generation_diagnostics(*, now: Optional[int] = None) -> list[dict[str, Any]]
             findings.append({"kind": "pending_generation", "severity": "warning", "transaction_id": tx["id"], "state": state})
         if state in {"failed", "rolled_back"}:
             findings.append({"kind": "failed_generation", "severity": "error", "transaction_id": tx["id"], "state": state})
+        if state == "verified" and (tx.get("activation_dependency") or {}).get("state") != "promoted":
+            findings.append({
+                "kind": "verifier_promotion_pending",
+                "severity": "error",
+                "transaction_id": tx["id"],
+            })
+        if (tx.get("rollback_data") or {}).get("interlocks_armed"):
+            findings.append({
+                "kind": "leaked_generation_interlock",
+                "severity": "critical",
+                "transaction_id": tx["id"],
+            })
         for worker in tx.get("worker_snapshot") or []:
             if not worker.get("isolated"):
                 findings.append({"kind": "non_isolated_generation_worker", "severity": "critical", "transaction_id": tx["id"], "pid": worker.get("pid")})
@@ -1042,6 +1408,23 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextlib.contextmanager
+def _activation_signal_guard() -> Iterator[None]:
+    previous: dict[int, Any] = {}
+
+    def interrupted(signum, _frame):
+        raise GenerationActivationError(f"activation interrupted by signal {signum}")
+
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, interrupted)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.action == "prepare":
@@ -1070,9 +1453,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 raise GenerationSafetyError(
                     "rollback_data.command must be a non-empty argv list with an absolute executable"
                 )
+            if not raw.get("health_url"):
+                raise GenerationSafetyError("health_url is required for application readiness proof")
             service_unit = str(raw.get("service_unit") or "hermes-gateway.service")
             raw["old_pid"] = _capture_service_pid(service_unit)
-            raw["worker_snapshot"] = snapshot_active_workers()
             tx = prepare_generation(**raw)
         except Exception as exc:
             print(f"generation preparation failed: {exc}", file=sys.stderr)
@@ -1088,7 +1472,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.action == "run":
         try:
-            run_activation(args.transaction_id)
+            with _activation_signal_guard():
+                run_activation(args.transaction_id)
         except Exception as exc:
             print(f"generation activation failed: {exc}", file=sys.stderr)
             return 1

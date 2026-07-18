@@ -708,8 +708,12 @@ class GatewayKanbanWatchersMixin:
         # normal board tick. A healthy new generation can finish a
         # crash-interrupted result write and arm exactly one verifier; unsafe
         # pending state remains visible to dispatch_once's fail-closed gate.
+        reconcile_generation_transactions = None
         try:
-            from hermes_cli.kanban_generation import register_gateway_runtime
+            from hermes_cli.kanban_generation import (
+                reconcile_generation_transactions,
+                register_gateway_runtime,
+            )
 
             await asyncio.to_thread(register_gateway_runtime)
         except Exception as exc:
@@ -1037,6 +1041,13 @@ class GatewayKanbanWatchersMixin:
             when users create a new board mid-run: no restart required,
             the next tick picks it up automatically.
             """
+            if reconcile_generation_transactions is not None:
+                try:
+                    reconcile_generation_transactions()
+                except Exception:
+                    logger.exception(
+                        "kanban dispatcher: generation reconciliation retry failed"
+                    )
             try:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:

@@ -10178,6 +10178,44 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
 ) -> DispatchResult:
+    """Run one dispatch tick serialized against gateway generation changes."""
+    try:
+        from hermes_cli.kanban_generation import dispatch_generation_guard
+    except Exception as exc:
+        _log.error("kanban dispatch: generation guard unavailable: %s", exc)
+        return DispatchResult(generation_blocked="generation-state-error")
+    with dispatch_generation_guard() as blocked:
+        if blocked:
+            return DispatchResult(generation_blocked=blocked)
+        return _dispatch_once_generation_guarded(
+            conn,
+            spawn_fn=spawn_fn,
+            ttl_seconds=ttl_seconds,
+            dry_run=dry_run,
+            max_spawn=max_spawn,
+            max_in_progress=max_in_progress,
+            failure_limit=failure_limit,
+            stale_timeout_seconds=stale_timeout_seconds,
+            board=board,
+            default_assignee=default_assignee,
+            max_in_progress_per_profile=max_in_progress_per_profile,
+        )
+
+
+def _dispatch_once_generation_guarded(
+    conn: sqlite3.Connection,
+    *,
+    spawn_fn=None,
+    ttl_seconds: Optional[int] = None,
+    dry_run: bool = False,
+    max_spawn: Optional[int] = None,
+    max_in_progress: Optional[int] = None,
+    failure_limit: int = DEFAULT_SPAWN_FAILURE_LIMIT,
+    stale_timeout_seconds: int = 0,
+    board: Optional[str] = None,
+    default_assignee: Optional[str] = None,
+    max_in_progress_per_profile: Optional[int] = None,
+) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
     Thin wrapper around :func:`_dispatch_once_locked`. It acquires a
@@ -10272,23 +10310,6 @@ def _dispatch_once_locked(
     ``board`` pins workspace/log/db resolution for this tick to a specific
     board. When omitted, the current-board resolution chain is used.
     """
-    # A gateway generation transaction gates every dispatch path, including
-    # the manual CLI and terminal-control remediation path below.  Checking
-    # before any lifecycle writes ensures an old generation cannot promote or
-    # spawn the post-activation verifier while replacement is in flight.
-    try:
-        from hermes_cli.kanban_generation import pending_generation
-
-        _pending_generation = pending_generation()
-    except Exception as exc:
-        # Corrupt/unreadable generation control state is a fail-closed safety
-        # condition, not permission to resume dispatch.  Surface a bounded
-        # synthetic id for telemetry without leaking filesystem details.
-        _log.error("kanban dispatch: generation gate could not be read: %s", exc)
-        return DispatchResult(generation_blocked="generation-state-error")
-    if _pending_generation is not None:
-        return DispatchResult(generation_blocked=str(_pending_generation.get("id") or "generation-active"))
-
     # Reap zombie children from previously spawned workers. See
     # reap_worker_zombies() for the full rationale.
     reap_worker_zombies()
@@ -10407,6 +10428,15 @@ def _dispatch_once_locked(
                 {"task_id": row["id"], "reason": "global_concurrency_cap"}
             )
             continue
+        try:
+            from hermes_cli.kanban_generation import verifier_wait_reason
+
+            if verifier_wait_reason(str(row["id"])) is not None:
+                continue
+        except Exception as exc:
+            _log.error("kanban dispatch: verifier generation gate could not be read: %s", exc)
+            result.generation_blocked = "generation-state-error"
+            return result
         row_assignee = row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee: when the dispatcher hits an

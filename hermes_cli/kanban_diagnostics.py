@@ -1106,7 +1106,29 @@ def _rule_gateway_generation(task, events, runs, now, cfg) -> list[Diagnostic]:
 
     task_id = str(_task_field(task, "id") or "")
     related: dict[str, dict] = {}
-    for tx in list_transactions():
+    try:
+        transactions = list_transactions()
+    except Exception as exc:
+        return [Diagnostic(
+            kind="malformed_generation_state",
+            severity="critical",
+            title="Gateway generation control state is malformed",
+            detail=(
+                "Dispatch is fail-closed because durable generation state could not be "
+                "validated. Inspect generation diagnostics and repair or restore the "
+                "transaction before resuming work."
+            ),
+            first_seen_at=now,
+            last_seen_at=now,
+            data={"error_type": type(exc).__name__},
+            actions=[DiagnosticAction(
+                kind="cli_hint",
+                label="Inspect generation diagnostics",
+                payload={"command": "python -m hermes_cli.kanban_generation diagnostics"},
+                suggested=True,
+            )],
+        )]
+    for tx in transactions:
         requester = str((tx.get("requesting") or {}).get("task_id") or "")
         verifier = str((tx.get("activation_dependency") or {}).get("task_id") or "")
         if task_id in {requester, verifier}:
@@ -1139,6 +1161,16 @@ def _rule_gateway_generation(task, events, runs, now, cfg) -> list[Diagnostic]:
             "error",
             "Gateway runtime source differs from the requested generation",
             "The active runtime marker does not match the transaction's requested source commit.",
+        ),
+        "verifier_promotion_pending": (
+            "error",
+            "Gateway is healthy but verifier promotion needs retry",
+            "Activation remains safely gated while startup reconciliation retries the agent-remediable board handoff.",
+        ),
+        "leaked_generation_interlock": (
+            "critical",
+            "Gateway generation safety interlock needs restoration",
+            "Durable recovery evidence shows an interlock may still be applied; startup reconciliation will retry restoration.",
         ),
     }
     out: list[Diagnostic] = []

@@ -1123,11 +1123,38 @@ def compute_resource_diagnostics(conn, *, now: Optional[int] = None) -> dict[str
     return grouped
 
 
+def compute_remote_process_diagnostics(conn) -> dict[str, list[Diagnostic]]:
+    """Return privacy-safe findings for untracked managed remote runners."""
+    from hermes_cli import kanban_db as kb
+
+    grouped: dict[str, list[Diagnostic]] = {}
+    for finding in kb.remote_process_integrity_diagnostics(conn):
+        if finding["kind"] == "remote_scan_unavailable":
+            continue
+        grouped.setdefault("remote-board", []).append(Diagnostic(
+            kind="untracked_remote_process",
+            severity="critical",
+            title="Managed hermes-mini process is not tracked by an active run",
+            detail=(
+                "A durable remote runner exists without a matching active board "
+                "handle. Verify its PID identity before cleanup."
+            ),
+            data={
+                "provider": finding["provider"],
+                "remote_pid": finding["remote_pid"],
+                "remote_start_ticks": finding["remote_start_ticks"],
+                "result_path": finding["result_path"],
+            },
+        ))
+    return grouped
+
+
 # Known kinds (for the UI's filter / legend / i18n keys). Update when
 # rules are added.
 DIAGNOSTIC_KINDS = (
     "orphan_worker_process",
     "orphan_remote_process",
+    "untracked_remote_process",
     "notification_delivery_failed",
     "hallucinated_cards",
     "triage_aux_unavailable",

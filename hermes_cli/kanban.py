@@ -1809,6 +1809,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 continue
             diags_by_task.setdefault(tid, []).extend(findings)
 
+        if not getattr(args, "task", None):
+            remote_diags = kd.compute_remote_process_diagnostics(conn)
+            for tid, findings in remote_diags.items():
+                diags_by_task.setdefault(tid, []).extend(findings)
+
         # Severity filter.
         sev = getattr(args, "severity", None)
         if sev:

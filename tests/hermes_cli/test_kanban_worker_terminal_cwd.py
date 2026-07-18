@@ -39,6 +39,7 @@ def _make_task(kb, *, assignee: str = "w"):
 
 def _capture_spawn_env(kb, monkeypatch, workspace: str) -> dict:
     monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    monkeypatch.setattr(kb, "_systemd_worker_config", lambda *_args, **_kwargs: None)
 
     captured: dict = {}
 

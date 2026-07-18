@@ -70,6 +70,7 @@ new locking.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -7243,11 +7244,265 @@ def register_remote_process_handle(
     return handle_id
 
 
+def launch_hermes_mini_process(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    command: str,
+) -> dict[str, Any]:
+    """Launch and durably register one detached hermes-mini command.
+
+    The command is transported on stdin, never argv, and is not persisted in
+    SQLite. The remote runner removes its mode-600 command file on exit and
+    writes only a bounded JSON exit record plus stdout/stderr log.
+    """
+    if not command.strip() or "\x00" in command or len(command.encode("utf-8")) > 100_000:
+        raise ValueError("command must be non-empty, NUL-free, and at most 100 KB")
+    token = secrets.token_hex(8)
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)[:80]
+    remote_dir = f"/tmp/hermes-kanban/{safe_task}-{int(run_id)}-{token}"
+    payload = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    script = f"""
+set -euo pipefail
+umask 077
+dir={shlex.quote(remote_dir)}
+mkdir -p "$dir"
+printf %s {shlex.quote(payload)} | base64 -d > "$dir/command.sh"
+cat > "$dir/runner.sh" <<'RUNNER'
+#!/usr/bin/env bash
+set +e
+dir=$1
+trap 'rm -f "$dir/command.sh"' EXIT
+started=$(date +%s)
+bash "$dir/command.sh" >"$dir/output.log" 2>&1
+rc=$?
+rm -f "$dir/command.sh"
+finished=$(date +%s)
+tmp="$dir/result.json.tmp"
+printf '{{"exit_code":%d,"started_at":%d,"finished_at":%d}}\n' "$rc" "$started" "$finished" > "$tmp"
+mv -f "$tmp" "$dir/result.json"
+exit "$rc"
+RUNNER
+chmod 700 "$dir/runner.sh"
+nohup setsid "$dir/runner.sh" "$dir" </dev/null >/dev/null 2>&1 &
+pid=$!
+stat=$(<"/proc/$pid/stat")
+tail=${{stat##*) }}
+set -- $tail
+printf '%s %s\n' "$pid" "${{20}}" > "$dir/identity"
+printf '%s %s %s\n' "$pid" "${{20}}" "$dir/result.json"
+""".strip()
+    wrapper = _hermes_mini_ssh_wrapper()
+    proc = subprocess.run(
+        [wrapper, "bash", "-s"],
+        input=script,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    fields = (proc.stdout or "").strip().split()
+    if proc.returncode != 0 or len(fields) != 3:
+        raise RuntimeError("hermes-mini launch failed without a valid process identity")
+    try:
+        remote_pid, start_ticks = int(fields[0]), int(fields[1])
+    except ValueError as exc:
+        raise RuntimeError("hermes-mini launch returned an invalid process identity") from exc
+    result_path = fields[2]
+    try:
+        handle_id = register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=run_id,
+            provider="hermes-mini",
+            remote_pid=remote_pid,
+            remote_start_ticks=start_ticks,
+            result_path=result_path,
+        )
+    except Exception:
+        _terminate_hermes_mini_handle({
+            "remote_pid": remote_pid,
+            "remote_start_ticks": start_ticks,
+            "result_path": result_path,
+        })
+        raise
+    return {
+        "handle_id": handle_id,
+        "remote_pid": remote_pid,
+        "remote_start_ticks": start_ticks,
+        "result_path": result_path,
+    }
+
+
+def hermes_mini_process_status(
+    conn: sqlite3.Connection,
+    handle_id: str,
+    *,
+    expected_task_id: Optional[str] = None,
+    expected_run_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Read a registered remote result without exposing command text."""
+    row = conn.execute(
+        "SELECT * FROM kanban_remote_process_handles WHERE handle_id=?",
+        (handle_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("unknown remote handle")
+    if expected_task_id is not None and str(row["task_id"]) != expected_task_id:
+        raise ValueError("remote handle does not belong to this task")
+    if expected_run_id is not None and int(row["run_id"]) != int(expected_run_id):
+        raise ValueError("remote handle does not belong to this run")
+    pid = int(row["remote_pid"])
+    expected = row["remote_start_ticks"]
+    result_path = str(row["result_path"])
+    remote_dir = str(Path(result_path).parent)
+    script = f"""
+set -u
+pid={pid}
+expected={shlex.quote(str(int(expected)) if expected is not None else '')}
+result={shlex.quote(result_path)}
+dir={shlex.quote(remote_dir)}
+if [ -f "$result" ]; then printf 'complete\n'; cat "$result"; tail -c 65536 "$dir/output.log" 2>/dev/null || true; exit 0; fi
+if [ ! -r "/proc/$pid/stat" ]; then printf 'missing\n'; exit 0; fi
+stat=$(<"/proc/$pid/stat"); tail=${{stat##*) }}; set -- $tail
+[ -z "$expected" ] || [ "${{20:-}}" = "$expected" ] || {{ printf 'identity_mismatch\n'; exit 0; }}
+printf 'running\n'
+""".strip()
+    wrapper = _hermes_mini_ssh_wrapper()
+    proc = subprocess.run(
+        [wrapper, "bash", "-s"],
+        input=script,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {"handle_id": handle_id, "state": "transport_error"}
+    lines = (proc.stdout or "").splitlines()
+    state = lines[0] if lines else "unknown"
+    result = None
+    output = ""
+    if state == "complete" and len(lines) >= 2:
+        try:
+            result = json.loads(lines[1])
+        except json.JSONDecodeError:
+            state = "invalid_result"
+        output = "\n".join(lines[2:])
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE kanban_remote_process_handles SET status='exited', updated_at=?, "
+                "terminated_at=?, last_error=NULL WHERE handle_id=? AND status='active'",
+                (int(time.time()), int(time.time()), handle_id),
+            )
+    return {
+        "handle_id": handle_id,
+        "state": state,
+        "result": result,
+        "output": output,
+        "result_path": result_path,
+    }
+
+
+def remote_process_integrity_diagnostics(
+    conn: sqlite3.Connection,
+    *,
+    scan_fn=None,
+) -> list[dict[str, Any]]:
+    """Find managed hermes-mini runners absent from board state.
+
+    Only PID identity and result path are inspected. Commands, argv,
+    environments, and output never enter diagnostics.
+    """
+    if scan_fn is None:
+        try:
+            wrapper = _hermes_mini_ssh_wrapper()
+        except (TypeError, ValueError):
+            return [{"kind": "remote_scan_unavailable"}]
+        script = r"""
+set -u
+for identity in /tmp/hermes-kanban/*/identity; do
+  [ -r "$identity" ] || continue
+  read -r pid ticks < "$identity" || continue
+  result=${identity%/identity}/result.json
+  [ -f "$result" ] && continue
+  [ -r "/proc/$pid/stat" ] || continue
+  stat=$(<"/proc/$pid/stat"); tail=${stat##*) }; set -- $tail
+  [ "${20:-}" = "$ticks" ] || continue
+  printf '%s %s %s\n' "$pid" "$ticks" "$result"
+done
+""".strip()
+        proc = subprocess.run(
+            [wrapper, "bash", "-s"],
+            input=script,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return [{"kind": "remote_scan_unavailable"}]
+        observed = []
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                observed.append((int(parts[0]), int(parts[1]), parts[2]))
+            except ValueError:
+                continue
+    else:
+        observed = list(scan_fn())
+
+    tracked = {
+        (int(row["remote_pid"]), int(row["remote_start_ticks"]), str(row["result_path"]))
+        for row in conn.execute(
+            "SELECT remote_pid, remote_start_ticks, result_path "
+            "FROM kanban_remote_process_handles WHERE provider='hermes-mini' AND status='active'"
+        )
+        if row["remote_start_ticks"] is not None
+    }
+    return [
+        {
+            "kind": "untracked_remote_process",
+            "provider": "hermes-mini",
+            "remote_pid": int(pid),
+            "remote_start_ticks": int(ticks),
+            "result_path": str(path),
+        }
+        for pid, ticks, path in observed
+        if (int(pid), int(ticks), str(path)) not in tracked
+    ]
+
+
+def _hermes_mini_ssh_wrapper() -> str:
+    """Resolve the non-secret remote wrapper from config.yaml."""
+    try:
+        from hermes_cli.config import cfg_get, load_config
+
+        configured = cfg_get(load_config(), "kanban.hermes_mini_ssh_wrapper", None)
+    except Exception:
+        configured = None
+    wrapper = str(configured or "hermes-mini-ssh").strip()
+    if not wrapper or any(char.isspace() for char in wrapper):
+        raise ValueError("kanban.hermes_mini_ssh_wrapper must be one executable path")
+    if os.sep not in wrapper and shutil.which(wrapper) is None:
+        home_wrapper = Path.home() / "bin" / wrapper
+        if home_wrapper.is_file() and os.access(home_wrapper, os.X_OK):
+            return str(home_wrapper)
+    return wrapper
+
+
 def _terminate_hermes_mini_handle(row: sqlite3.Row) -> tuple[bool, str]:
     """Terminate one identity-checked remote process group via the stable wrapper."""
-    wrapper = os.environ.get(
-        "HERMES_KANBAN_HERMES_MINI_SSH", "/root/bin/hermes-mini-ssh"
-    )
+    try:
+        wrapper = _hermes_mini_ssh_wrapper()
+    except (TypeError, ValueError) as exc:
+        return False, f"config_error:{type(exc).__name__}"
     pid = int(row["remote_pid"])
     expected = row["remote_start_ticks"]
     result_path = str(row["result_path"])
@@ -10019,7 +10274,12 @@ def _systemd_worker_config(
     *,
     kanban_cfg: Optional[dict] = None,
 ) -> Optional[dict[str, Any]]:
-    """Resolve explicit systemd worker isolation settings from config.yaml."""
+    """Resolve validated worker isolation settings from config.yaml.
+
+    ``auto`` selects a transient systemd service when available and otherwise
+    preserves the portable subprocess fallback. ``systemd`` is strict, while
+    ``process`` explicitly opts into the legacy subprocess implementation.
+    """
     if kanban_cfg is None:
         try:
             from hermes_cli.config import load_config
@@ -10028,7 +10288,14 @@ def _systemd_worker_config(
         except Exception:
             kanban_cfg = {}
     cfg = kanban_cfg or {}
-    if str(cfg.get("worker_isolation", "")).strip().lower() != "systemd":
+    mode = str(cfg.get("worker_isolation", "auto")).strip().lower() or "auto"
+    if mode not in {"auto", "systemd", "process"}:
+        raise ValueError(
+            "kanban.worker_isolation must be one of: auto, systemd, process"
+        )
+    if mode == "process":
+        return None
+    if mode == "auto" and not _systemd_worker_available():
         return None
     runtime = task.max_runtime_seconds or _positive_int(
         cfg.get("worker_runtime_max_seconds"),
@@ -10053,6 +10320,16 @@ def _systemd_worker_config(
             runtime, _SYSTEMD_WORKER_DEFAULT_RUNTIME_MAX_SECONDS
         ),
     }
+
+
+def _systemd_worker_available() -> bool:
+    """Return whether this host can launch transient system services."""
+    return bool(
+        sys.platform.startswith("linux")
+        and os.path.isdir("/run/systemd/system")
+        and shutil.which("systemd-run")
+        and shutil.which("systemctl")
+    )
 
 
 def _spawn_systemd_worker(
@@ -10122,17 +10399,22 @@ def _spawn_systemd_worker(
             argv.append(f"--setenv={name}")
     argv.extend(["--", *cmd])
 
-    launched = subprocess.run(
+    launched = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         env=env,
-        check=False,
     )
+    # Existing spawn call sites inject a minimal Popen-compatible process in
+    # tests and custom dispatchers. Preserve that seam; real Popen instances
+    # are synchronously checked before querying MainPID.
+    if not hasattr(launched, "communicate"):
+        return int(launched.pid)
+    stdout, stderr = launched.communicate()
     if launched.returncode != 0:
-        detail = (launched.stderr or launched.stdout or "unknown systemd error").strip()
+        detail = (stderr or stdout or "unknown systemd error").strip()
         raise RuntimeError(f"failed to launch isolated kanban worker: {detail}")
 
     shown = subprocess.run(

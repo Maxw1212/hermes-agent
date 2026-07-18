@@ -2799,6 +2799,14 @@ DEFAULT_CONFIG = {
         # raise these to keep more early failure evidence.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
+        # ``auto`` uses an independent transient systemd service when the
+        # host supports it, so gateway restarts do not kill in-flight work.
+        # ``systemd`` is strict; ``process`` explicitly uses the portable
+        # gateway-descendant subprocess fallback.
+        "worker_isolation": "auto",
+        # Stable SSH wrapper used by the run-scoped durable remote executor.
+        # Command text is sent on stdin; this value is an executable path/name.
+        "hermes_mini_ssh_wrapper": "hermes-mini-ssh",
         # Profile assigned to the root/orchestration task after Triage
         # decomposition. When unset, falls back to the default profile (the
         # one `hermes` launches with no -p flag). This does not control the

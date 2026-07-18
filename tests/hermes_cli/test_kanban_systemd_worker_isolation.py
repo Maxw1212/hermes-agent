@@ -33,7 +33,9 @@ def _task(**overrides):
 def test_systemd_worker_config_is_explicit_and_bounded():
     task = _task(max_runtime_seconds=321)
 
-    assert kb._systemd_worker_config(task, kanban_cfg={}) is None
+    assert kb._systemd_worker_config(
+        task, kanban_cfg={"worker_isolation": "process"}
+    ) is None
     cfg = kb._systemd_worker_config(
         task,
         kanban_cfg={
@@ -57,6 +59,29 @@ def test_systemd_worker_config_is_explicit_and_bounded():
     }
 
 
+def test_auto_isolation_selects_systemd_when_available(monkeypatch):
+    monkeypatch.setattr(kb, "_systemd_worker_available", lambda: True)
+    assert kb._systemd_worker_config(
+        _task(), kanban_cfg={"worker_isolation": "auto"}
+    ) is not None
+
+
+def test_auto_isolation_falls_back_when_systemd_unavailable(monkeypatch):
+    monkeypatch.setattr(kb, "_systemd_worker_available", lambda: False)
+    assert kb._systemd_worker_config(
+        _task(), kanban_cfg={"worker_isolation": "auto"}
+    ) is None
+
+
+def test_unknown_isolation_mode_is_rejected():
+    import pytest
+
+    with pytest.raises(ValueError, match="worker_isolation"):
+        kb._systemd_worker_config(
+            _task(), kanban_cfg={"worker_isolation": "typo"}
+        )
+
+
 def test_spawn_systemd_worker_uses_transient_service_and_returns_main_pid(
     tmp_path, monkeypatch
 ):
@@ -75,7 +100,18 @@ def test_spawn_systemd_worker_uses_transient_service_and_returns_main_pid(
             return SimpleNamespace(returncode=0, stdout="4242\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+    class FakeLaunch:
+        returncode = 0
+
+        def communicate(self):
+            return "", ""
+
+    def fake_popen(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return FakeLaunch()
+
     monkeypatch.setattr(kb.subprocess, "run", fake_run)
+    monkeypatch.setattr(kb.subprocess, "Popen", fake_popen)
     isolation = {
         "slice": "hermes-workers.slice",
         "memory_high": "1100M",

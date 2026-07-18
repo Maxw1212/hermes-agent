@@ -58,6 +58,7 @@ def test_kanban_tools_visible_with_env_var(monkeypatch, tmp_path):
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
         "kanban_comment", "kanban_create", "kanban_link",
         "kanban_attach", "kanban_attach_url", "kanban_attachments",
+        "kanban_remote_run",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
 
@@ -167,10 +168,20 @@ def worker_env(monkeypatch, tmp_path):
     try:
         tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
         kb.claim_task(conn, tid)
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.current_run_id is not None
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     return tid
+
+
+def _pin_worker_run(monkeypatch, kb, task_id, *, board=None):
+    with kb.connect(board=board) as conn:
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
 
 
 def test_show_defaults_to_env_task_id(worker_env):
@@ -644,6 +655,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", goal_task_id)
+    _pin_worker_run(monkeypatch, kb, goal_task_id)
 
     # Mock the judge to reject the completion. The gate only runs when a
     # judge is reachable, so force the availability probe True as well.
@@ -700,6 +712,7 @@ def test_complete_goal_mode_allows_when_judge_unavailable(monkeypatch, tmp_path)
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", goal_task_id)
+    _pin_worker_run(monkeypatch, kb, goal_task_id)
 
     # No judge reachable. judge_goal must not even be consulted; if it were,
     # this stub would reject — so reaching "done" proves the probe short-circuit.
@@ -765,6 +778,7 @@ def _make_goal_mode_worker_env(monkeypatch, tmp_path):
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", goal_task_id)
+    _pin_worker_run(monkeypatch, kb, goal_task_id)
     return goal_task_id
 
 
@@ -966,6 +980,53 @@ def test_comment_rejects_stale_worker_after_terminal_transition(worker_env):
     assert "no longer active" in out["error"]
 
 
+def test_every_worker_mutation_rejects_stale_exact_run(worker_env, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, worker_env)
+        assert task is not None and task.current_run_id is not None
+        assert kb.block_task(
+            conn,
+            worker_env,
+            reason="stop",
+            expected_run_id=task.current_run_id,
+        )
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        kt,
+        "_download_url_with_cap",
+        lambda *_: (_ for _ in ()).throw(AssertionError("stale URL fetched")),
+    )
+    calls = [
+        (kt._handle_complete, {"summary": "late"}),
+        (kt._handle_block, {"reason": "late"}),
+        (kt._handle_heartbeat, {}),
+        (kt._handle_comment, {"task_id": worker_env, "body": "late"}),
+        (kt._handle_attach, {"filename": "late.txt", "content_base64": "eA=="}),
+        (
+            kt._handle_attach_url,
+            {"url": "https://example.com/late.txt", "filename": "late.txt"},
+        ),
+        (kt._handle_create, {"title": "late", "assignee": "test-worker"}),
+        (kt._handle_link, {"parent_id": worker_env, "child_id": "t_other"}),
+    ]
+    for handler, args in calls:
+        result = json.loads(handler(args))
+        assert "no longer active" in result["error"], handler.__name__
+
+    conn = kb.connect()
+    try:
+        assert kb.list_attachments(conn, worker_env) == []
+        assert len(kb.list_tasks(conn)) == 1
+    finally:
+        conn.close()
+
+
 def test_comment_ignores_caller_supplied_author(worker_env):
     """``args["author"]`` is no longer honored — the author is always
     derived from ``HERMES_PROFILE`` so a worker can't forge a comment
@@ -1039,6 +1100,7 @@ def test_create_inherits_worker_dir_workspace(monkeypatch, worker_env):
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", self_tid)
+    _pin_worker_run(monkeypatch, kb, self_tid)
 
     d = json.loads(kt._handle_create({"title": "follow-up", "assignee": "peer"}))
     assert d["ok"] is True
@@ -1066,6 +1128,7 @@ def test_create_explicit_workspace_beats_inheritance(monkeypatch, worker_env):
     finally:
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", self_tid)
+    _pin_worker_run(monkeypatch, kb, self_tid)
 
     d = json.loads(kt._handle_create({
         "title": "scratch child", "assignee": "peer",
@@ -1982,6 +2045,7 @@ def test_board_param_routes_heartbeat_to_alt_board(monkeypatch, tmp_path):
         tid = kb.create_task(conn, title="alt hb", assignee="alt-worker")
         kb.claim_task(conn, tid)
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    _pin_worker_run(monkeypatch, kb, tid, board="alt")
 
     from tools import kanban_tools as kt
     out = kt._handle_heartbeat({"note": "alive on alt", "board": "alt"})
@@ -2209,6 +2273,8 @@ def test_create_gateway_origin_is_required_even_when_legacy_gate_is_false(
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
 
     from tools import kanban_tools as kt
     out = kt._handle_create({

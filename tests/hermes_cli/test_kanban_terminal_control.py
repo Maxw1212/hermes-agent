@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 from pathlib import Path
@@ -377,3 +378,101 @@ def test_remote_orphan_diagnostic_clears_after_reap_event():
     }
     diagnostics = compute_task_diagnostics(task, [failed, reaped], [], now=103)
     assert "orphan_remote_process" not in {item.kind for item in diagnostics}
+
+
+def test_remote_integrity_diagnostic_reports_only_untracked_identity():
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="remote", assignee="worker")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        kb.register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=task.current_run_id,
+            provider="hermes-mini",
+            remote_pid=11111,
+            remote_start_ticks=22222,
+            result_path="/tmp/hermes-kanban/tracked/result.json",
+        )
+        findings = kb.remote_process_integrity_diagnostics(
+            conn,
+            scan_fn=lambda: [
+                (11111, 22222, "/tmp/hermes-kanban/tracked/result.json"),
+                (33333, 44444, "/tmp/hermes-kanban/untracked/result.json"),
+            ],
+        )
+        assert findings == [{
+            "kind": "untracked_remote_process",
+            "provider": "hermes-mini",
+            "remote_pid": 33333,
+            "remote_start_ticks": 44444,
+            "result_path": "/tmp/hermes-kanban/untracked/result.json",
+        }]
+
+
+def test_hermes_mini_launch_transports_command_on_stdin_and_registers(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return type("Result", (), {
+            "returncode": 0,
+            "stdout": "55555 66666 /tmp/hermes-kanban/probe/result.json\n",
+            "stderr": "",
+        })()
+
+    monkeypatch.setattr(kb.subprocess, "run", fake_run)
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="remote", assignee="worker")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        launched = kb.launch_hermes_mini_process(
+            conn,
+            task_id,
+            run_id=task.current_run_id,
+            command="printf private-command-marker",
+        )
+        assert launched["handle_id"].startswith("rh_")
+        argv, kwargs = calls[0]
+        assert argv[-2:] == ["bash", "-s"]
+        assert "private-command-marker" not in " ".join(argv)
+        assert "private-command-marker" not in str(
+            conn.execute(
+                "SELECT * FROM kanban_remote_process_handles"
+            ).fetchall()
+        )
+        encoded = base64.b64encode(b"printf private-command-marker").decode("ascii")
+        assert encoded in kwargs["input"]
+
+
+def test_remote_status_rejects_cross_task_handle_before_transport(monkeypatch):
+    monkeypatch.setattr(
+        kb.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("ownership check must precede remote transport")
+        ),
+    )
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="owner", assignee="worker")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        handle = kb.register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=task.current_run_id,
+            provider="hermes-mini",
+            remote_pid=12345,
+            remote_start_ticks=67890,
+            result_path="/tmp/hermes-kanban/owner/result.json",
+        )
+        with pytest.raises(ValueError, match="does not belong"):
+            kb.hermes_mini_process_status(
+                conn,
+                handle,
+                expected_task_id="t_other",
+                expected_run_id=task.current_run_id,
+            )

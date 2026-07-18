@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import Any, Optional
 
 from agent.redact import redact_sensitive_text
@@ -91,6 +92,11 @@ def _check_kanban_orchestrator_mode() -> bool:
     if os.environ.get("HERMES_KANBAN_TASK"):
         return False
     return _profile_has_kanban_toolset()
+
+
+def _check_kanban_remote_mode() -> bool:
+    """Expose durable remote execution only to dispatcher workers."""
+    return bool(os.environ.get("HERMES_KANBAN_TASK"))
 
 
 # ---------------------------------------------------------------------------
@@ -164,20 +170,24 @@ def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
     return None
 
 
-def _enforce_active_worker_run() -> Optional[str]:
+def _enforce_active_worker_run(*, board: Optional[str] = None) -> Optional[str]:
     """Reject writes from a dispatcher worker after its run became terminal."""
     tid = os.environ.get("HERMES_KANBAN_TASK")
     if not tid:
         return None
     run_id = _worker_run_id(tid)
+    if run_id is None:
+        return tool_error(
+            f"worker run identity is missing or invalid for {tid}; refusing unpinned write"
+        )
     try:
-        kb, conn = _connect()
+        kb, conn = _connect(board=board)
         try:
             task = kb.get_task(conn, tid)
             if (
                 task is None
                 or task.status != "running"
-                or (run_id is not None and task.current_run_id != run_id)
+                or task.current_run_id != run_id
             ):
                 return tool_error(
                     f"worker run is no longer active for {tid}; refusing stale write"
@@ -541,6 +551,9 @@ def _handle_complete(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     summary = args.get("summary")
     metadata = args.get("metadata")
     result = args.get("result")
@@ -712,6 +725,9 @@ def _handle_block(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     reason = args.get("reason")
     if not reason or not str(reason).strip():
         return tool_error("reason is required — explain what input you need")
@@ -798,6 +814,9 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     note = args.get("note")
     board = args.get("board")
     try:
@@ -839,7 +858,7 @@ def _handle_comment(args: dict, **kw) -> str:
             "task_id is required (use the current task id if that's what "
             "you mean — pulls from env but kept explicit here)"
         )
-    active_err = _enforce_active_worker_run()
+    active_err = _enforce_active_worker_run(board=args.get("board"))
     if active_err:
         return active_err
     body = args.get("body")
@@ -889,6 +908,9 @@ def _handle_attach(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     filename = args.get("filename")
     if not filename or not str(filename).strip():
         return tool_error("filename is required")
@@ -1008,6 +1030,11 @@ def _handle_attach_url(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    # Reject before fetching so a stale worker cannot cause network I/O or
+    # write a blob after its exact run has ended.
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     url = args.get("url")
     if not url or not str(url).strip():
         return tool_error("url is required")
@@ -1090,12 +1117,62 @@ def _handle_attachments(args: dict, **kw) -> str:
         return tool_error(f"kanban_attachments: {e}")
 
 
+def _handle_remote_run(args: dict, **kw) -> str:
+    """Launch or poll a durable, registered hermes-mini process."""
+    tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not tid:
+        return tool_error("kanban_remote_run is available only to a dispatched worker")
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
+    run_id = _worker_run_id(tid)
+    assert run_id is not None
+    command = args.get("command")
+    handle_id = args.get("handle_id")
+    if bool(command) == bool(handle_id):
+        return tool_error("provide exactly one of command or handle_id")
+    try:
+        wait_seconds = max(0, min(300, int(args.get("wait_seconds") or 0)))
+    except (TypeError, ValueError):
+        return tool_error("wait_seconds must be an integer from 0 to 300")
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            if command:
+                launched = kb.launch_hermes_mini_process(
+                    conn, tid, run_id=run_id, command=str(command)
+                )
+                handle_id = launched["handle_id"]
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                status = kb.hermes_mini_process_status(
+                    conn,
+                    str(handle_id),
+                    expected_task_id=tid,
+                    expected_run_id=run_id,
+                )
+                if status["state"] != "running" or time.monotonic() >= deadline:
+                    return _ok(**status)
+                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+        finally:
+            conn.close()
+    except ValueError as e:
+        return tool_error(f"kanban_remote_run: {e}")
+    except Exception as e:
+        logger.exception("kanban_remote_run failed")
+        return tool_error(f"kanban_remote_run: {e}")
+
+
 def _handle_create(args: dict, **kw) -> str:
     """Create a child task. Orchestrator workers use this to fan out.
 
     ``parents`` can be a list of task ids; dependency-gated promotion
     works as usual.
     """
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     title = args.get("title")
     if not title or not str(title).strip():
         return tool_error("title is required")
@@ -1355,6 +1432,9 @@ def _handle_unblock(args: dict, **kw) -> str:
 
 def _handle_link(args: dict, **kw) -> str:
     """Add a parent→child dependency edge after the fact."""
+    active_err = _enforce_active_worker_run(board=args.get("board"))
+    if active_err:
+        return active_err
     parent_id = args.get("parent_id")
     child_id = args.get("child_id")
     if not parent_id or not child_id:
@@ -1761,6 +1841,37 @@ KANBAN_ATTACHMENTS_SCHEMA = {
     },
 }
 
+KANBAN_REMOTE_RUN_SCHEMA = {
+    "name": "kanban_remote_run",
+    "description": (
+        "Launch heavy work durably on hermes-mini or poll a prior handle. "
+        "The remote PID/result are registered to this exact run, survive "
+        "gateway interruption, and are reaped after the run ends. The command "
+        "is transported on stdin and is never stored in the board database."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "Shell command to launch. Do not embed secrets.",
+            },
+            "handle_id": {
+                "type": "string",
+                "description": "Existing handle to poll instead of launching.",
+            },
+            "wait_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 300,
+            },
+            "board": _board_schema_prop(),
+        },
+        "required": [],
+    },
+}
+
+
 KANBAN_CREATE_SCHEMA = {
     "name": "kanban_create",
     "description": (
@@ -2056,6 +2167,15 @@ registry.register(
     handler=_handle_attachments,
     check_fn=_check_kanban_mode,
     emoji="📎",
+)
+
+registry.register(
+    name="kanban_remote_run",
+    toolset="kanban",
+    schema=KANBAN_REMOTE_RUN_SCHEMA,
+    handler=_handle_remote_run,
+    check_fn=_check_kanban_remote_mode,
+    emoji="🖥",
 )
 
 registry.register(

@@ -2325,11 +2325,8 @@ def test_worktree_no_path_no_board_default_raises(kanban_home, tmp_path, monkeyp
     _init_git_repo(decoy_repo)
     monkeypatch.chdir(decoy_repo)
     with kb.connect() as conn:
-        t = kb.create_task(conn, title="ship", workspace_kind="worktree")
-        task = kb.get_task(conn, t)
-        assert task is not None
         with pytest.raises(ValueError, match="default_workdir"):
-            kb.resolve_workspace(task)
+            kb.create_task(conn, title="ship", workspace_kind="worktree")
 
 
 def test_worktree_workspace_explicit_target_materializes_linked_worktree(kanban_home, tmp_path):
@@ -3554,6 +3551,13 @@ def test_migrate_add_optional_columns_tolerates_concurrent_migration(kanban_home
 
     # Running migration on an already-migrated schema must not raise.
     kb._migrate_add_optional_columns(conn)
+    migrated = {
+        row["name"]: row
+        for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+    }
+    assert migrated["closure_root_id"]["type"] == "TEXT"
+    assert migrated["closure_owner"]["notnull"] == 1
+    assert migrated["closure_owner"]["dflt_value"] == "0"
     conn.close()
 
 

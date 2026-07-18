@@ -916,6 +916,40 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     # extends the claim TTL; we don't want to second-guess that here).
     if _task_field(task, "claim_lock"):
         return []
+    # A ready row can be intentionally waiting even though it has no worker:
+    # resource arbitration and explicit dependency repair both retain durable
+    # wait evidence. Do not mislabel those as stranded while that evidence is
+    # still active; board-level resource diagnostics surface the actual holder.
+    if _task_field(task, "resource_wait_reason"):
+        return []
+    if _task_field(task, "dependency_wait_reason"):
+        return []
+    last_resource_wait = max(
+        (_event_ts(ev) for ev in events if _event_kind(ev) == "resource_wait"),
+        default=0,
+    )
+    last_resource_change = max(
+        (
+            _event_ts(ev) for ev in events
+            if _event_kind(ev) in {"resource_acquired", "resource_released"}
+        ),
+        default=0,
+    )
+    if last_resource_wait and last_resource_wait > last_resource_change:
+        return []
+    last_dependency_wait = max(
+        (_event_ts(ev) for ev in events if _event_kind(ev) == "dependency_wait"),
+        default=0,
+    )
+    last_dependency_clear = max(
+        (
+            _event_ts(ev) for ev in events
+            if _event_kind(ev) in {"promoted", "unblocked", "unlinked"}
+        ),
+        default=0,
+    )
+    if last_dependency_wait and last_dependency_wait > last_dependency_clear:
+        return []
     assignee = _task_field(task, "assignee") or ""
     if not assignee.strip():
         # Unassigned tasks: the dispatcher's ``skipped_unassigned`` is

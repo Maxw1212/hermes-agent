@@ -304,18 +304,39 @@ def _compute_task_diagnostics(
     ).fetchall():
         runs_by_task.setdefault(run_row["task_id"], []).append(run_row)
 
+    # Derive live wait state from the graph/lease tables, not only from event
+    # history. A racy or manually promoted ready row can still have an undone
+    # explicit parent, and active resource conflicts are authoritative even if
+    # an older wait event was pruned.
+    dependency_waiting = {
+        row["child_id"]
+        for row in conn.execute(
+            f"SELECT DISTINCT l.child_id FROM task_links l "
+            f"JOIN tasks p ON p.id=l.parent_id "
+            f"WHERE l.child_id IN ({placeholders}) "
+            "AND p.status NOT IN ('done','archived')",
+            tuple(row_ids),
+        ).fetchall()
+    }
+    resource_diagnostics = kd.compute_resource_diagnostics(conn)
+
     out: dict[str, list[dict]] = {}
     for r in rows:
         tid = r["id"]
+        task_view = dict(r)
+        if tid in dependency_waiting:
+            task_view["dependency_wait_reason"] = "explicit parent remains unresolved"
+        if tid in resource_diagnostics:
+            task_view["resource_wait_reason"] = "active resource lease conflict"
         diags = kd.compute_task_diagnostics(
-            r,
+            task_view,
             events_by_task.get(tid, []),
             runs_by_task.get(tid, []),
             config=diag_config,
         )
         if diags:
             out[tid] = [d.to_dict() for d in diags]
-    for tid, diags in kd.compute_resource_diagnostics(conn).items():
+    for tid, diags in resource_diagnostics.items():
         if task_ids is None or tid in task_ids:
             out.setdefault(tid, []).extend(d.to_dict() for d in diags)
     return out

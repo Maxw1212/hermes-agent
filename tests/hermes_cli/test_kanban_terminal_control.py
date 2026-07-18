@@ -1,5 +1,6 @@
 import base64
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -7,6 +8,11 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_diagnostics import compute_task_diagnostics
+
+
+@pytest.fixture(autouse=True)
+def _configured_worker_profiles(monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
 
 
 def _latest_event(conn, task_id, kind):
@@ -27,8 +33,14 @@ def test_agent_remediable_stop_creates_one_bounded_continuation_with_resources(t
             assignee="worker",
             workspace_kind="dir",
             workspace_path=str(workspace),
+            skills=["verification"],
             resources=[{"resource": f"repo:{workspace}", "mode": "exclusive"}],
             max_runtime_seconds=7200,
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram", "chat_id": "chat-1",
+                "thread_id": "topic-9", "notifier_profile": "ops",
+            },
         )
         kb.block_task(conn, task_id, reason="review-required: verify the existing output")
 
@@ -44,9 +56,19 @@ def test_agent_remediable_stop_creates_one_bounded_continuation_with_resources(t
         assert continuation.status == "ready"
         assert continuation.workspace_kind == "dir"
         assert continuation.workspace_path == str(workspace)
+        assert continuation.assignee == "worker"
+        assert continuation.skills == ["verification"]
+        assert continuation.delivery_required is True
+        assert continuation.delivery_chat_id == "chat-1"
+        assert continuation.delivery_thread_id == "topic-9"
         assert continuation.max_runtime_seconds == kb.TERMINAL_CONTROL_MAX_RUNTIME_SECONDS
         assert continuation.max_retries == 1
         assert continuation.idempotency_key == f"terminal-control:{task_id}"
+        with pytest.raises(ValueError, match="active closure owner"):
+            kb.create_task(
+                conn, title="duplicate owner", closure_root_id=task_id,
+                closure_owner=True,
+            )
         assert kb.child_ids(conn, continuation_id) == [task_id]
         assert kb.list_task_resources(conn, continuation_id) == [
             {"resource": f"repo:{workspace}", "mode": "exclusive", "source": "explicit"}
@@ -72,6 +94,20 @@ def test_needs_max_is_restricted_and_does_not_create_continuation():
         event = _latest_event(conn, task_id, "control_needs_max")
         assert event is not None
         assert kb.get_task(conn, task_id).status == "blocked"
+
+
+def test_invalid_assignee_is_reported_instead_of_creating_continuation(monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: False)
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="cannot dispatch", assignee="missing")
+        kb.block_task(conn, task_id, reason="review-required: verify")
+
+        result = kb.terminal_control_tick(conn)
+
+        assert result.remediations_created == []
+        assert result.needs_max == [task_id]
+        event = _latest_event(conn, task_id, "control_needs_max")
+        assert "assignee profile is unavailable" in event["payload"]
 
 
 def test_completed_continuation_verifies_and_closes_original_and_promotes_child(tmp_path):
@@ -106,6 +142,157 @@ def test_completed_continuation_verifies_and_closes_original_and_promotes_child(
         event = _latest_event(conn, original, "control_complete")
         assert event is not None
         assert event["payload"] is not None
+
+
+def test_completed_closure_owner_with_required_child_keeps_root_in_progress(tmp_path):
+    workspace = tmp_path / "closure"
+    workspace.mkdir()
+    artifact = workspace / "owner-proof.txt"
+    artifact.write_text("verified", encoding="utf-8")
+    with kb.connect() as conn:
+        root = kb.create_task(
+            conn, title="umbrella", assignee="worker",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        kb.block_task(conn, root, reason="review-required: continue")
+        owner = kb.terminal_control_tick(conn).remediations_created[0][1]
+        required = kb.create_task(conn, title="required acceptance", assignee="worker")
+        grandchild = kb.create_task(
+            conn, title="required live acceptance", assignee="worker", parents=[required],
+        )
+        kb.link_tasks(conn, owner, required)
+        assert kb.get_task(conn, required).closure_root_id == root
+        assert kb.get_task(conn, grandchild).closure_root_id == root
+        kb.complete_task(
+            conn, owner, summary="checkpoint verified",
+            metadata={"artifacts": [str(artifact)], "verification": "pass"},
+        )
+
+        first = kb.terminal_control_tick(conn)
+        assert root not in first.completed
+        assert kb.get_task(conn, root).status == "blocked"
+        assert _latest_event(conn, root, "control_complete") is None
+        assert _latest_event(conn, root, "closure_in_progress") is not None
+
+        kb.complete_task(conn, required, summary="live acceptance passed")
+        kb.complete_task(conn, grandchild, summary="grandchild acceptance passed")
+        completed = kb.terminal_control_tick(conn)
+        final = kb.terminal_control_tick(conn)
+
+        assert completed.completed == [root]
+        assert final.completed == []
+        assert kb.get_task(conn, root).status == "done"
+        assert _latest_event(conn, required, "control_complete") is None
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (root,),
+        ).fetchone()[0] == 1
+
+
+def test_supervisor_reopens_premature_root_and_converges_without_duplicate_owner(tmp_path):
+    workspace = tmp_path / "restart"
+    workspace.mkdir()
+    with kb.connect() as conn:
+        root = kb.create_task(
+            conn, title="restart umbrella", assignee="worker",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        owner = kb.create_task(
+            conn, title="owner", assignee="worker",
+            idempotency_key=f"terminal-control:{root}",
+        )
+        child = kb.create_task(conn, title="child", assignee="worker", parents=[owner])
+        kb.complete_task(conn, root, summary="premature")
+
+        kb.terminal_control_tick(conn)
+        kb.terminal_control_tick(conn)
+
+        assert kb.get_task(conn, root).status == "blocked"
+        assert kb.get_task(conn, child).closure_root_id == root
+        assert _latest_event(conn, root, "control_complete") is None
+        assert conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE closure_root_id=? AND closure_owner=1 "
+            "AND status!='archived'", (root,),
+        ).fetchone()[0] == 1
+
+
+def test_worktree_creation_requires_absolute_anchor_and_recovery_replaces_historical_owner(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "README.md").write_text("anchor\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="resolvable absolute"):
+            kb.create_task(conn, title="malformed", workspace_kind="worktree")
+
+        root = kb.create_task(
+            conn, title="anchored", assignee="worker",
+            workspace_kind="worktree", workspace_path=str(repo),
+            branch_name="feature/closure-recovery",
+        )
+        bad = kb.create_task(
+            conn, title="historical", assignee="worker",
+            workspace_kind="scratch",
+            idempotency_key=f"terminal-control:{root}",
+            closure_root_id=root, closure_owner=True,
+        )
+        prerequisite = kb.create_task(conn, title="prerequisite", assignee="worker")
+        descendant = kb.create_task(conn, title="legacy descendant", assignee="worker")
+        kb.link_tasks(conn, prerequisite, bad)
+        kb.link_tasks(conn, bad, descendant)
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='worktree', workspace_path=NULL WHERE id=?",
+            (bad,),
+        )
+        conn.execute("UPDATE tasks SET closure_root_id=NULL WHERE id=?", (descendant,))
+        conn.commit()
+
+        kb.terminal_control_tick(conn)
+        owners = conn.execute(
+            "SELECT * FROM tasks WHERE closure_root_id=? AND closure_owner=1 ORDER BY created_at, id",
+            (root,),
+        ).fetchall()
+        active = [row for row in owners if row["status"] != "archived"]
+        assert len(active) == 1
+        assert active[0]["id"] != bad
+        assert Path(active[0]["workspace_path"]).is_absolute()
+        assert active[0]["branch_name"] == "feature/closure-recovery"
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (bad,)).fetchone()[0] == "archived"
+        replacement = active[0]["id"]
+        assert conn.execute(
+            "SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?",
+            (prerequisite, replacement),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?",
+            (replacement, descendant),
+        ).fetchone()
+        assert kb.get_task(conn, descendant).closure_root_id == root
+        assert kb.get_task(conn, root).closure_root_id is None
+        resolved = kb.resolve_workspace(kb.get_task(conn, replacement))
+        assert resolved == Path(active[0]["workspace_path"])
+        assert resolved.is_dir()
+
+        kb.terminal_control_tick(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE closure_root_id=? AND closure_owner=1 "
+            "AND status!='archived'", (root,),
+        ).fetchone()[0] == 1
+
+        # Simulate an interruption after the malformed owner was archived and
+        # before a durable active replacement survived. Recovery uses the
+        # archived supersession marker and converges to one owner again.
+        conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (active[0]["id"],))
+        conn.commit()
+        kb.terminal_control_tick(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE closure_root_id=? AND closure_owner=1 "
+            "AND status!='archived'", (root,),
+        ).fetchone()[0] == 1
 
 
 def test_control_continuation_dispatch_obeys_resource_lease(tmp_path, all_assignees_spawnable):

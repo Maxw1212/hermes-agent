@@ -8,8 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 # ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+from hermes_cli import kanban_db as kb
+
+
+@pytest.fixture(autouse=True)
+def _configured_worker_profiles(monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
@@ -69,7 +74,8 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
 
     fake_adapter.send.assert_called_once()
     call_msg = fake_adapter.send.call_args[0][1]
-    assert "verified complete" in call_msg
+    assert "✅ COMPLETE" in call_msg
+    assert "WHAT WAS COMPLETED" in call_msg
 
     conn = kb.connect()
     try:
@@ -77,6 +83,83 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
     finally:
         conn.close()
     assert subs == [], "Subscription should be unsub after completed event"
+
+
+@pytest.mark.asyncio
+async def test_transitive_closure_delivers_one_final_ack_to_exact_origin(
+    kanban_home, tmp_path,
+):
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    workspace = tmp_path / "closure-delivery"
+    workspace.mkdir()
+    proof = workspace / "proof.txt"
+    proof.write_text("pass", encoding="utf-8")
+    conn = kb.connect()
+    try:
+        root = kb.create_task(
+            conn, title="delivery root", assignee="worker",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        kb.add_notify_sub(
+            conn, task_id=root, platform="telegram", chat_id="chat1",
+            thread_id="exact-topic",
+        )
+        kb.block_task(conn, root, reason="review-required: continue")
+        owner = kb.terminal_control_tick(conn).remediations_created[0][1]
+        child = kb.create_task(conn, title="required child", parents=[owner])
+        kb.complete_task(
+            conn, owner, summary="checkpoint",
+            metadata={"artifacts": [str(proof)], "verification": "pass"},
+        )
+        kb.terminal_control_tick(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE kind='control_complete' "
+            "AND task_id IN (?, ?)", (root, owner),
+        ).fetchone()[0] == 0
+
+        kb.complete_task(conn, child, summary="acceptance passed")
+        kb.terminal_control_tick(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (root,),
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+    fake_adapter = MagicMock()
+
+    async def _send_and_stop(chat_id, msg, metadata=None):
+        runner._running = False
+
+    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+    original_sleep = asyncio.sleep
+
+    async def _fast_sleep(_):
+        await original_sleep(0)
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=1), timeout=10.0,
+        )
+
+    fake_adapter.send.assert_called_once()
+    assert fake_adapter.send.call_args.args[0] == "chat1"
+    assert fake_adapter.send.call_args.kwargs["metadata"]["thread_id"] == "exact-topic"
+    assert "✅ COMPLETE" in fake_adapter.send.call_args.args[1]
+    conn = kb.connect()
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=? "
+            "AND kind='notification_delivered'", (root,),
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
 
 
 @pytest.mark.asyncio
@@ -133,7 +216,8 @@ async def test_notifier_raw_abnormal_events_wait_for_final_control_decision(kind
 
     # Raw retry noise is silent; one final control decision is delivered.
     fake_adapter.send.assert_called_once()
-    assert "needs Max" in fake_adapter.send.call_args[0][1]
+    assert "⛔ BLOCKED" in fake_adapter.send.call_args[0][1]
+    assert "ACTION REQUIRED" in fake_adapter.send.call_args[0][1]
 
     # ...but the subscription survives so a respawn-then-same-event cycle
     # reaches the user too. The cursor (last_event_id) advanced inside
@@ -231,7 +315,7 @@ async def test_notifier_second_needs_max_decision_delivers(kanban_home):
             timeout=10.0,
         )
 
-    blocked_deliveries = [m for m in delivered_msgs if "needs Max" in m]
+    blocked_deliveries = [m for m in delivered_msgs if "⛔ BLOCKED" in m]
     assert "second decision" not in blocked_deliveries[0]
     assert "second decision" in blocked_deliveries[1]
     assert len(blocked_deliveries) == 2, (

@@ -595,6 +595,41 @@ def test_stranded_in_ready_respects_config_override():
     assert len(stranded) == 1
 
 
+def test_ready_with_active_resource_wait_is_waiting_not_stranded():
+    now = 100_000
+    task = _task(status="ready", assignee="demo")
+    events = [
+        _event("created", ts=now - 4 * 3600),
+        _event("resource_wait", ts=now - 60),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    assert "stranded_in_ready" not in {d.kind for d in diags}
+
+
+def test_ready_with_live_dependency_projection_is_waiting_not_stranded():
+    now = 100_000
+    task = _task(
+        status="ready", assignee="demo",
+        dependency_wait_reason="explicit parent remains unresolved",
+    )
+    diags = kd.compute_task_diagnostics(
+        task, [_event("created", ts=now - 4 * 3600)], [], now=now,
+    )
+    assert "stranded_in_ready" not in {d.kind for d in diags}
+
+
+def test_ready_resource_wait_cleared_then_exceeding_sla_is_stranded():
+    now = 100_000
+    task = _task(status="ready", assignee="demo")
+    events = [
+        _event("created", ts=now - 4 * 3600),
+        _event("resource_wait", ts=now - 3 * 3600),
+        _event("resource_released", ts=now - 2 * 3600),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    assert [d.kind for d in diags].count("stranded_in_ready") == 1
+
+
 def test_stranded_in_ready_falls_back_to_created_at():
     """When events have no ready-transition kind, the rule falls back
     to the task's ``created_at`` so an ancient stranded task isn't

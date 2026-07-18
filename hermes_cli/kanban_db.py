@@ -923,6 +923,10 @@ class Task:
     delivery_thread_id: str = ""
     delivery_user_id: Optional[str] = None
     delivery_profile: Optional[str] = None
+    # Durable transitive-closure lineage. Only the closure root may emit the
+    # final user-facing acknowledgement; descendants inherit this root.
+    closure_root_id: Optional[str] = None
+    closure_owner: bool = False
     resources: list[dict] = field(default_factory=list)
     resource_wait_reason: Optional[str] = None
 
@@ -1028,6 +1032,12 @@ class Task:
             ),
             delivery_profile=(
                 row["delivery_profile"] if "delivery_profile" in keys else None
+            ),
+            closure_root_id=(
+                row["closure_root_id"] if "closure_root_id" in keys else None
+            ),
+            closure_owner=(
+                bool(row["closure_owner"]) if "closure_owner" in keys else False
             ),
         )
 
@@ -1230,7 +1240,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     delivery_chat_id    TEXT,
     delivery_thread_id  TEXT NOT NULL DEFAULT '',
     delivery_user_id    TEXT,
-    delivery_profile    TEXT
+    delivery_profile    TEXT,
+    -- Durable ownership for transitive umbrella completion.
+    closure_root_id     TEXT,
+    closure_owner       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2101,6 +2114,14 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         if name not in cols:
             _add_column_if_missing(conn, "tasks", name, definition)
 
+    closure_columns = {
+        "closure_root_id": "closure_root_id TEXT",
+        "closure_owner": "closure_owner INTEGER NOT NULL DEFAULT 0",
+    }
+    for name, definition in closure_columns.items():
+        if name not in cols:
+            _add_column_if_missing(conn, "tasks", name, definition)
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2115,6 +2136,11 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
+    if "status" in cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_closure_root "
+            "ON tasks(closure_root_id, closure_owner, status)"
+        )
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -2288,6 +2314,7 @@ _REBUILD_SPECS = {
         " thread_id TEXT NOT NULL DEFAULT '', user_id TEXT,"
         " notifier_profile TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
+        " claim_token TEXT, claim_event_id INTEGER, claim_expires INTEGER,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),
@@ -3021,6 +3048,8 @@ def create_task(
     resources: Optional[Iterable[Any]] = None,
     delivery_origin: Optional[dict[str, Any]] = None,
     delivery_required: Optional[bool] = None,
+    closure_root_id: Optional[str] = None,
+    closure_owner: bool = False,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -3106,6 +3135,23 @@ def create_task(
                 project_repo = str(project_obj.primary_path)
 
     parents = tuple(p for p in parents if p)
+
+    # Persist closure lineage in the same transaction as the task and links.
+    # The active worker wins; linked parents cover non-worker recovery paths.
+    if closure_root_id is not None:
+        closure_root_id = str(closure_root_id).strip() or None
+    if closure_root_id is None:
+        for source_id in (os.environ.get("HERMES_KANBAN_TASK"), *parents):
+            if not source_id:
+                continue
+            lineage = conn.execute(
+                "SELECT closure_root_id FROM tasks WHERE id=?", (source_id,)
+            ).fetchone()
+            if lineage and lineage["closure_root_id"]:
+                closure_root_id = str(lineage["closure_root_id"])
+                break
+    if closure_owner and closure_root_id is None:
+        raise ValueError("closure_owner requires closure_root_id")
 
     # Resolve once before the insert transaction. Explicit caller metadata wins;
     # otherwise use the bound gateway context, the current worker's source card,
@@ -3211,6 +3257,15 @@ def create_task(
         if board_default:
             workspace_path = str(board_default)
 
+    if workspace_kind == "worktree" and project_repo is None and (
+        not workspace_path
+        or not Path(str(workspace_path)).expanduser().is_absolute()
+    ):
+        raise ValueError(
+            "worktree workspace requires a resolvable absolute repository/workspace path "
+            "(set workspace_path, link a project, or configure board default_workdir)"
+        )
+
     # Keep the resolved caller inputs immutable across task-id retries.  Every
     # candidate derives its concrete worktree, branch, and inferred claim from
     # these values so an id collision cannot leak the failed id into the task
@@ -3229,6 +3284,18 @@ def create_task(
         candidate_resource_claims = list(explicit_resource_claims)
         try:
             with write_txn(conn):
+                if closure_root_id is not None and not conn.execute(
+                    "SELECT 1 FROM tasks WHERE id=?", (closure_root_id,)
+                ).fetchone():
+                    raise ValueError(f"unknown closure root task: {closure_root_id}")
+                if closure_owner and conn.execute(
+                    "SELECT 1 FROM tasks WHERE closure_root_id=? "
+                    "AND closure_owner=1 AND status!='archived' LIMIT 1",
+                    (closure_root_id,),
+                ).fetchone():
+                    raise ValueError(
+                        f"active closure owner already exists for {closure_root_id}"
+                    )
                 # Determine task status from parent status, unless the caller
                 # parks it directly in blocked for human-ops review or in
                 # triage for a specifier.
@@ -3309,8 +3376,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, goal_mode, goal_max_turns, session_id,
                         delivery_required, delivery_platform, delivery_chat_id,
-                        delivery_thread_id, delivery_user_id, delivery_profile
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        delivery_thread_id, delivery_user_id, delivery_profile,
+                        closure_root_id, closure_owner
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3339,6 +3407,8 @@ def create_task(
                         resolved_origin["thread_id"] if resolved_origin else "",
                         resolved_origin["user_id"] if resolved_origin else None,
                         resolved_origin["notifier_profile"] if resolved_origin else None,
+                        closure_root_id,
+                        1 if closure_owner else 0,
                     ),
                 )
                 if resolved_origin is not None:
@@ -3532,6 +3602,24 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
             "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
             (parent_id, child_id),
         )
+        parent_lineage = conn.execute(
+            "SELECT closure_root_id FROM tasks WHERE id=?", (parent_id,)
+        ).fetchone()
+        child_lineage = conn.execute(
+            "SELECT closure_root_id FROM tasks WHERE id=?", (child_id,)
+        ).fetchone()
+        if (
+            parent_lineage and parent_lineage["closure_root_id"]
+            and child_lineage and not child_lineage["closure_root_id"]
+        ):
+            conn.execute(
+                "WITH RECURSIVE descendants(id) AS ("
+                " SELECT ? UNION SELECT l.child_id FROM task_links l "
+                " JOIN descendants d ON l.parent_id=d.id"
+                ") UPDATE tasks SET closure_root_id=?, closure_owner=0 "
+                "WHERE id IN (SELECT id FROM descendants) AND closure_root_id IS NULL",
+                (child_id, parent_lineage["closure_root_id"]),
+            )
         parent_origin = _stored_delivery_origin(conn, parent_id)
         child_row = conn.execute(
             "SELECT delivery_platform, delivery_chat_id FROM tasks WHERE id=?",
@@ -7639,6 +7727,254 @@ def reap_terminal_remote_process_handles(
     return cleaned
 
 
+def unresolved_closure_members(
+    conn: sqlite3.Connection,
+    root_task_id: str,
+    *,
+    exclude_task_id: Optional[str] = None,
+) -> list[Task]:
+    """Return required closure members that have not reached a terminal state."""
+    params: list[Any] = [root_task_id]
+    sql = (
+        "SELECT * FROM tasks WHERE closure_root_id=? "
+        "AND status NOT IN ('done', 'archived')"
+    )
+    if exclude_task_id:
+        sql += " AND id!=?"
+        params.append(exclude_task_id)
+    sql += " ORDER BY created_at, id"
+    return [Task.from_row(row) for row in conn.execute(sql, tuple(params)).fetchall()]
+
+
+def _closure_assignee_exists(assignee: Optional[str]) -> bool:
+    """Return whether a closure worker can actually be dispatched."""
+    if not assignee:
+        return False
+    try:
+        from hermes_cli.profiles import profile_exists
+    except Exception:
+        # Minimal installs may not expose profile discovery. Dispatch still
+        # owns the final spawnability check in that environment.
+        return True
+    return bool(profile_exists(assignee))
+
+
+def _repair_closure_state(conn: sqlite3.Connection) -> None:
+    """Converge interrupted closure bookkeeping before classification.
+
+    This is intentionally idempotent. It backfills lineage for historical
+    terminal-control continuations, reopens roots that were prematurely marked
+    done, and replaces malformed closure owners from the root's valid anchor.
+    """
+    prefix_len = len(_TERMINAL_CONTROL_KEY_PREFIX)
+    with write_txn(conn):
+        historical = conn.execute(
+            "SELECT id, idempotency_key FROM tasks WHERE idempotency_key LIKE ? "
+            "AND closure_root_id IS NULL",
+            (f"{_TERMINAL_CONTROL_KEY_PREFIX}%",),
+        ).fetchall()
+        for row in historical:
+            root_id = str(row["idempotency_key"])[prefix_len:].strip()
+            if root_id and conn.execute(
+                "SELECT 1 FROM tasks WHERE id=?", (root_id,)
+            ).fetchone():
+                conn.execute(
+                    "UPDATE tasks SET closure_root_id=?, closure_owner=1 WHERE id=?",
+                    (root_id, row["id"]),
+                )
+                conn.execute(
+                    "WITH RECURSIVE descendants(id) AS ("
+                    " SELECT child_id FROM task_links WHERE parent_id=?"
+                    " UNION SELECT l.child_id FROM task_links l "
+                    " JOIN descendants d ON l.parent_id=d.id"
+                    ") UPDATE tasks SET closure_root_id=?, closure_owner=0 "
+                    "WHERE id IN (SELECT id FROM descendants) AND id!=? "
+                    "AND closure_root_id IS NULL",
+                    (row["id"], root_id, root_id),
+                )
+
+        roots = conn.execute(
+            "SELECT DISTINCT closure_root_id FROM tasks "
+            "WHERE closure_root_id IS NOT NULL"
+        ).fetchall()
+        for root_row in roots:
+            root_id = str(root_row["closure_root_id"])
+            unresolved = conn.execute(
+                "SELECT 1 FROM tasks WHERE closure_root_id=? "
+                "AND status NOT IN ('done','archived') LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            root = conn.execute(
+                "SELECT status FROM tasks WHERE id=?", (root_id,)
+            ).fetchone()
+            if unresolved and root and root["status"] == "done":
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', completed_at=NULL WHERE id=?",
+                    (root_id,),
+                )
+                _append_event(
+                    conn, root_id, "closure_reopened",
+                    {"reason": "required descendants remain unresolved"},
+                )
+
+    # Repair malformed owners outside the transaction because create_task owns
+    # its own write transaction. Archiving first makes the idempotency key free;
+    # a crash between the two steps is recovered on the next tick.
+    candidates = conn.execute(
+        "SELECT t.id, t.closure_root_id, t.status, t.workspace_path FROM tasks t "
+        "WHERE t.closure_owner=1 AND t.closure_root_id IS NOT NULL AND ("
+        " (t.status NOT IN ('done','archived') AND t.workspace_kind='worktree') "
+        " OR (t.status='archived' "
+        "  AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.kind='closure_superseded') "
+        "  AND NOT EXISTS (SELECT 1 FROM tasks a WHERE a.closure_root_id=t.closure_root_id "
+        "                  AND a.closure_owner=1 AND a.status!='archived'))"
+        ") ORDER BY t.created_at DESC, t.id DESC"
+    ).fetchall()
+    malformed = [
+        row for row in candidates
+        if row["status"] == "archived"
+        or not row["workspace_path"]
+        or not Path(str(row["workspace_path"])).expanduser().is_absolute()
+    ]
+    for row in malformed:
+        bad_id = str(row["id"])
+        root_id = str(row["closure_root_id"])
+        bad_task = get_task(conn, bad_id)
+        root = get_task(conn, root_id)
+        root_anchor = (
+            Path(root.workspace_path).expanduser()
+            if root is not None and root.workspace_path else None
+        )
+        root_anchor_valid = bool(root_anchor and root_anchor.is_absolute())
+        if root_anchor_valid and root and root.workspace_kind == "worktree":
+            root_anchor_valid = bool(
+                _git_toplevel(root_anchor) is not None
+                or _repo_root_for_worktree_target(root_anchor.parent) is not None
+            )
+        if root is None or not root_anchor_valid:
+            with write_txn(conn):
+                if not conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id=? "
+                    "AND kind='closure_repair_blocked' LIMIT 1", (bad_id,),
+                ).fetchone():
+                    _append_event(
+                        conn, bad_id, "closure_repair_blocked",
+                        {"reason": "root has no safe absolute repository anchor"},
+                    )
+            continue
+        if not _closure_assignee_exists(root.assignee):
+            with write_txn(conn):
+                if not conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id=? "
+                    "AND kind='closure_repair_blocked' LIMIT 1", (bad_id,),
+                ).fetchone():
+                    _append_event(
+                        conn, bad_id, "closure_repair_blocked",
+                        {
+                            "reason": "assignee profile is unavailable: "
+                            f"{root.assignee or 'unassigned'}"
+                        },
+                    )
+            continue
+        if row["status"] != "archived":
+            with write_txn(conn):
+                conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (bad_id,))
+                _append_event(
+                    conn, bad_id, "closure_superseded",
+                    {"closure_root_id": root_id, "reason": "malformed worktree workspace"},
+                )
+        malformed_resources = list_task_resources(conn, bad_id)
+        source_resources = malformed_resources or list_task_resources(conn, root_id)
+        resources = [
+            {"resource": item["resource"], "mode": item["mode"]}
+            for item in source_resources
+        ]
+        origin_task = (
+            root if root.delivery_platform and root.delivery_chat_id
+            else bad_task
+        )
+        replacement = create_task(
+            conn,
+            title=f"Verify and finish: {root.title}"[:240],
+            body=(
+                f"Recovered bounded continuation for {root_id}; supersedes {bad_id}. "
+                "Preserve prior evidence and finish the original acceptance contract."
+            ),
+            assignee=root.assignee,
+            created_by="terminal-control-recovery",
+            workspace_kind=root.workspace_kind,
+            workspace_path=root.workspace_path,
+            branch_name=root.branch_name,
+            tenant=root.tenant,
+            priority=max(int(root.priority), 100),
+            idempotency_key=f"{_TERMINAL_CONTROL_KEY_PREFIX}{root_id}",
+            max_runtime_seconds=TERMINAL_CONTROL_MAX_RUNTIME_SECONDS,
+            skills=root.skills,
+            max_retries=1,
+            goal_mode=True,
+            goal_max_turns=min(int(root.goal_max_turns or 8), 8),
+            session_id=root.session_id,
+            resources=resources,
+            delivery_required=(
+                root.delivery_required
+                or bool(bad_task and bad_task.delivery_required)
+            ),
+            delivery_origin=(
+                {
+                    "platform": origin_task.delivery_platform,
+                    "chat_id": origin_task.delivery_chat_id,
+                    "thread_id": origin_task.delivery_thread_id,
+                    "user_id": origin_task.delivery_user_id,
+                    "notifier_profile": origin_task.delivery_profile,
+                }
+                if origin_task
+                and origin_task.delivery_platform and origin_task.delivery_chat_id
+                else None
+            ),
+            closure_root_id=root_id,
+            closure_owner=True,
+        )
+        with write_txn(conn):
+            outgoing = conn.execute(
+                "SELECT child_id FROM task_links WHERE parent_id=?", (bad_id,),
+            ).fetchall()
+            incoming = conn.execute(
+                "SELECT parent_id FROM task_links WHERE child_id=?", (bad_id,),
+            ).fetchall()
+            conn.execute(
+                "INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES (?, ?)",
+                (replacement, root_id),
+            )
+            for link in outgoing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES (?, ?)",
+                    (replacement, link["child_id"]),
+                )
+            for link in incoming:
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES (?, ?)",
+                    (link["parent_id"], replacement),
+                )
+            conn.execute(
+                "WITH RECURSIVE descendants(id) AS ("
+                " SELECT child_id FROM task_links WHERE parent_id=?"
+                " UNION SELECT l.child_id FROM task_links l JOIN descendants d ON l.parent_id=d.id"
+                ") UPDATE tasks SET closure_root_id=?, closure_owner=0 "
+                "WHERE id IN (SELECT id FROM descendants) AND id!=? "
+                "AND closure_root_id IS NULL",
+                (replacement, root_id, root_id),
+            )
+            _append_event(
+                conn, root_id, "closure_owner_repaired",
+                {
+                    "superseded_task_id": bad_id,
+                    "replacement_task_id": replacement,
+                    "preserved_outgoing_links": len(outgoing),
+                    "preserved_incoming_links": len(incoming),
+                },
+            )
+
+
 def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
     """Classify stopped work and take the deterministic next action.
 
@@ -7650,6 +7986,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
     # Reap remote execution that outlived its exact run before classification
     # can create or dispatch a continuation against the same resources.
     reap_terminal_remote_process_handles(conn)
+    _repair_closure_state(conn)
     result = TerminalControlResult()
     handled = _terminal_control_handled_event_ids(conn)
     placeholders = ",".join("?" for _ in _TERMINAL_CONTROL_SOURCE_KINDS)
@@ -7718,7 +8055,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
         original_id = _terminal_control_original_id(task)
         if original_id:
             original = get_task(conn, original_id)
-            if original is None or original.status in {"done", "archived"}:
+            if original is None or original.status == "archived":
                 with write_txn(conn):
                     _terminal_control_mark_classified(
                         conn, task.id, event, "COMPLETE", action="original_already_terminal",
@@ -7727,6 +8064,34 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
             if event.kind == "completed" and task.status == "done":
                 verified, summary, metadata = _terminal_control_completion_verified(conn, task.id)
                 if verified:
+                    unresolved = unresolved_closure_members(
+                        conn, original_id, exclude_task_id=task.id,
+                    )
+                    if unresolved:
+                        unresolved_ids = [item.id for item in unresolved[:50]]
+                        with write_txn(conn):
+                            previous = conn.execute(
+                                "SELECT payload FROM task_events WHERE task_id=? "
+                                "AND kind='closure_in_progress' ORDER BY id DESC LIMIT 1",
+                                (original_id,),
+                            ).fetchone()
+                            try:
+                                previous_payload = (
+                                    json.loads(previous["payload"])
+                                    if previous and previous["payload"] else {}
+                                )
+                            except (TypeError, ValueError):
+                                previous_payload = {}
+                            if previous_payload.get("unresolved_task_ids") != unresolved_ids:
+                                _append_event(
+                                    conn, original_id, "closure_in_progress",
+                                    {
+                                        "closure_owner_id": task.id,
+                                        "unresolved_task_ids": unresolved_ids,
+                                        "message": "IN PROGRESS: required descendants remain unresolved",
+                                    },
+                                )
+                        continue
                     closed = complete_task(
                         conn,
                         original_id,
@@ -7796,21 +8161,47 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
             continue
 
         if event.kind == "completed" and task.status == "done":
-            verified, verified_summary, _verified_metadata = (
-                _terminal_control_completion_verified(conn, task.id)
+            closure_owned = (
+                not task.closure_root_id
+                and conn.execute(
+                    "SELECT 1 FROM tasks WHERE closure_root_id=? AND closure_owner=1 LIMIT 1",
+                    (task.id,),
+                ).fetchone() is not None
+            )
+            if closure_owned:
+                # A root-level completed event may predate its required
+                # descendants (or be replayed after restart). The designated
+                # closure owner is the only path allowed to acknowledge the
+                # umbrella as complete.
+                with write_txn(conn):
+                    _terminal_control_mark_classified(
+                        conn, task.id, event, "IN PROGRESS", action="closure_owned",
+                    )
+                continue
+            verified, verified_summary, _ = _terminal_control_completion_verified(
+                conn, task.id
             )
             if verified:
                 with write_txn(conn):
                     _terminal_control_mark_classified(conn, task.id, event, "COMPLETE")
-                    _append_event(
-                        conn, task.id, "control_complete",
-                        {
-                            "source_event_id": event.id,
-                            "summary": verified_summary[:400],
-                            "artifacts": (event.payload or {}).get("artifacts"),
-                        },
-                        run_id=event.run_id,
-                    )
+                    # Closure members are intermediate evidence. Only the root
+                    # emits the single final user-facing COMPLETE.
+                    already_announced = conn.execute(
+                        "SELECT 1 FROM task_events WHERE task_id=? AND kind='control_complete' LIMIT 1",
+                        (task.id,),
+                    ).fetchone()
+                    if not task.closure_root_id and not already_announced:
+                        _append_event(
+                            conn, task.id, "control_complete",
+                            {
+                                "source_event_id": event.id,
+                                "summary": verified_summary[:400],
+                                "artifacts": (event.payload or {}).get("artifacts"),
+                            },
+                            run_id=event.run_id,
+                        )
+                if task.closure_root_id or already_announced:
+                    continue
                 result.completed.append(task.id)
                 continue
             # A worker's `complete` call is a claim, not verification. Reopen
@@ -7835,6 +8226,26 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 )
                 _terminal_control_mark_classified(
                     conn, task.id, event, "NEEDS_MAX", reason=reason,
+                )
+                _append_event(
+                    conn, task.id, "control_needs_max",
+                    {"source_event_id": event.id, "reason": reason},
+                    run_id=event.run_id,
+                )
+            result.needs_max.append(task.id)
+            continue
+
+        if not _closure_assignee_exists(task.assignee):
+            reason = f"assignee profile is unavailable: {task.assignee or 'unassigned'}"
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', claim_lock=NULL, "
+                    "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
+                    (task.id,),
+                )
+                _terminal_control_mark_classified(
+                    conn, task.id, event, "NEEDS_MAX", reason=reason,
+                    action="invalid_assignee",
                 )
                 _append_event(
                     conn, task.id, "control_needs_max",
@@ -7917,6 +8328,8 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                     }
                     if task.delivery_platform and task.delivery_chat_id else None
                 ),
+                closure_root_id=task.closure_root_id or task.id,
+                closure_owner=not bool(task.closure_root_id),
             )
         with write_txn(conn):
             conn.execute(

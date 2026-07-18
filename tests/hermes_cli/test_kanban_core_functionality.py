@@ -1074,7 +1074,9 @@ def test_create_task_persists_max_runtime(kanban_home):
         conn.close()
 
 
-def test_enforce_max_runtime_integrates_with_dispatch(kanban_home, monkeypatch):
+def test_enforce_max_runtime_integrates_with_dispatch(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
     """enforce_max_runtime + dispatch_once integrate cleanly — a timed-out
     task goes through ``timed_out`` → ``ready`` and dispatch_once can then
     re-spawn it without re-reporting the timeout."""
@@ -2652,13 +2654,12 @@ def test_resolve_workspace_rejects_relative_worktree_path(kanban_home):
     """Worktree paths also must be absolute when explicitly set."""
     conn = kb.connect()
     try:
-        tid = kb.create_task(
-            conn, title="wt", assignee="worker",
-            workspace_kind="worktree",
-            workspace_path="../escape",
-        )
-        with pytest.raises(ValueError, match=r"non-absolute"):
-            kb.resolve_workspace(kb.get_task(conn, tid))
+        with pytest.raises(ValueError, match=r"absolute"):
+            kb.create_task(
+                conn, title="wt", assignee="worker",
+                workspace_kind="worktree",
+                workspace_path="../escape",
+            )
     finally:
         conn.close()
 
@@ -4603,7 +4604,9 @@ def test_reclaim_task_clears_failure_counter(kanban_home):
         conn.close()
 
 
-def test_dispatch_once_integrates_stale_detection(kanban_home, monkeypatch):
+def test_dispatch_once_integrates_stale_detection(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
     """dispatch_once with stale_timeout_seconds reclaims stale running tasks."""
     import hermes_cli.kanban_db as _kb
 

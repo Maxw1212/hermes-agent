@@ -2147,6 +2147,28 @@ def test_task_diagnostics_filter_surfaces_resource_conflict_for_either_task(
         assert [d["kind"] for d in diagnostics] == ["concurrent_resource_conflict"]
 
 
+def test_ready_task_with_live_parent_is_waiting_not_stranded(client):
+    conn = kb.connect()
+    try:
+        parent = kb.create_task(conn, title="live parent", assignee="alice")
+        child = kb.create_task(conn, title="racy child", assignee="bob", parents=[parent])
+        old = int(time.time()) - 4 * 3600
+        # Reproduce a stale/racy promotion that left a ready child behind an
+        # unresolved explicit parent. Live graph state must beat generic SLA.
+        conn.execute("UPDATE tasks SET status='ready', created_at=? WHERE id=?", (old, child))
+        conn.execute("UPDATE task_events SET created_at=? WHERE task_id=?", (old, child))
+        conn.commit()
+    finally:
+        conn.close()
+
+    response = client.get(f"/api/plugins/kanban/tasks/{child}")
+    assert response.status_code == 200
+    kinds = {
+        d["kind"] for d in response.json()["task"].get("diagnostics", [])
+    }
+    assert "stranded_in_ready" not in kinds
+
+
 def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     conn = kb.connect()
     try:

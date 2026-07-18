@@ -88,12 +88,9 @@ def _set_cron_session_title(session_db, session_id, base_title):
 
 
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
-    """Return a compact one-line failure message for chat delivery.
+    """Return a safe action-oriented failure message for chat delivery."""
+    from gateway.notification_formatter import format_failed
 
-    Full details stay in the cron output directory and the logs. Chat should
-    show the operator what broke without dumping provider JSON, retry noise, or
-    stack traces into the delivery channel.
-    """
     job_name = job.get("name") or job.get("id") or "cron job"
     text = (error or "unknown error").strip()
     lower = text.lower()
@@ -105,26 +102,24 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
             reason = "weekly usage limit"
         elif "quota" in lower:
             reason = "quota limit"
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider {reason}. "
-            "Fallback chain was exhausted or unavailable. "
-            "Full details saved in cron output."
+        return format_failed(
+            f"provider {reason}; the fallback chain was unavailable",
+            subject=f"Cron {job_name}",
         )
 
     if "readtimeout" in lower or "timed out" in lower or "timeout" in lower:
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider timeout. "
-            "Fallback chain was exhausted or unavailable. "
-            "Full details saved in cron output."
+        return format_failed(
+            "the provider timed out and the fallback chain was unavailable",
+            subject=f"Cron {job_name}",
         )
 
     # Match authentication/authorization wording at a word boundary and the
     # 401/403 status codes as whole tokens, so "oauth", "4015" and similar do
     # not trip a misleading auth message.
     if re.search(r"authenticat|authoriz", lower) or re.search(r"\b(401|403)\b", text):
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider authentication error. "
-            "Full details saved in cron output."
+        return format_failed(
+            "provider authentication failed",
+            subject=f"Cron {job_name}",
         )
 
     # Strip common exception wrappers and collapse provider payloads. Bound
@@ -137,7 +132,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > 180:
         cleaned = cleaned[:177].rstrip() + "..."
-    return f"⚠️ Cron '{job_name}' failed: {cleaned}"
+    return format_failed(cleaned, subject=f"Cron {job_name}")
 
 
 class CronPromptInjectionBlocked(Exception):
@@ -1477,29 +1472,14 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
     from tools.send_message_tool import _send_to_platform
     from gateway.config import load_gateway_config, Platform
 
-    # Optionally wrap the content with a header/footer so the user knows this
-    # is a cron delivery.  Wrapping is on by default; set cron.wrap_response: false
-    # in config.yaml for clean output.
-    wrap_response = True
+    # User-facing cron output is never wrapped with internal job identifiers or
+    # management boilerplate. Detailed provenance remains in cron output/logs.
     user_cfg = None
     try:
         user_cfg = load_config()
-        wrap_response = user_cfg.get("cron", {}).get("wrap_response", True)
     except Exception:
         pass
-
-    if wrap_response:
-        task_name = job.get("name", job["id"])
-        job_id = job.get("id", "")
-        delivery_content = (
-            f"Cronjob Response: {task_name}\n"
-            f"(job_id: {job_id})\n"
-            f"-------------\n\n"
-            f"{content}\n\n"
-            f"To stop or manage this job, send me a new message (e.g. \"stop reminder {task_name}\")."
-        )
-    else:
-        delivery_content = content
+    delivery_content = content
 
     # Extract MEDIA: tags so attachments are forwarded as files, not raw text
     from gateway.platforms.base import BasePlatformAdapter
@@ -2621,7 +2601,7 @@ def run_job(
     # to use. Keep this block self-contained.
     #
     # Semantics:
-    #   - script stdout (trimmed) → delivered verbatim as the final message
+    #   - script stdout (trimmed) → normalized into an action notice
     #   - empty stdout            → silent run (no delivery, success=True)
     #   - non-zero exit / timeout → delivered as an error alert, success=False
     #   - wakeAgent=false gate    → treated like empty stdout (silent), since
@@ -2661,11 +2641,8 @@ def run_job(
             # Script crashed / timed out / exited non-zero.  Deliver the
             # error so the user knows the watchdog itself broke — silent
             # failure for an alerting job is the worst-case outcome.
-            alert = (
-                f"⚠ Cron watchdog '{job_name}' script failed\n\n"
-                f"{output}\n\n"
-                f"Time: {now_iso}"
-            )
+            from gateway.notification_formatter import format_failed
+            alert = format_failed(output, subject=f"Cron watcher {job_name}")
             doc = (
                 f"# Cron Job: {job_name}\n\n"
                 f"**Job ID:** {job_id}\n"
@@ -2710,7 +2687,8 @@ def run_job(
             f"---\n\n"
             f"{output}\n"
         )
-        return True, doc, output, None
+        from gateway.notification_formatter import format_script_alert
+        return True, doc, format_script_alert(output, subject=f"Cron watcher {job_name}"), None
 
     # ---------------------------------------------------------------
     # Default (LLM) path — import and construct the agent machinery now

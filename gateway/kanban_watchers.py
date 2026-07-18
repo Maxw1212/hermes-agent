@@ -15,25 +15,12 @@ import logging
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-
-from agent.i18n import t
 
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
-
-
-def _format_event_time(ts: int) -> str:
-    """Render an event time in the configured user timezone with its label."""
-    try:
-        from hermes_time import get_timezone
-        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(get_timezone())
-    except Exception:
-        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone()
-    return dt.strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 
 def _resolve_auto_decompose_settings(
@@ -354,8 +341,6 @@ class GatewayKanbanWatchersMixin:
                             d.get("claim_token"),
                         )
                         continue
-                    title = (task.title if task else sub["task_id"])[:120]
-                    board_tag = f"[{board_slug}] " if board_slug else ""
                     delivery_kinds = {event.kind for event in d["events"]}
                     delivered_event_ids: list[int] = []
                     for ev in d["events"]:
@@ -366,42 +351,26 @@ class GatewayKanbanWatchersMixin:
                         # the same clean-exit failure.
                         if kind == "gave_up" and "protocol_violation" in delivery_kinds:
                             continue
-                        # Identity prefix: attribute terminal pings to the
-                        # worker that did the work. Makes fleets (where one
-                        # chat subscribes to many tasks) legible at a glance.
-                        who = (task.assignee if task and task.assignee else None)
-                        tag = f"@{who} " if who else ""
+                        from gateway.notification_formatter import (
+                            format_kanban_blocked,
+                            format_kanban_complete,
+                        )
                         if kind == "control_complete":
-                            handoff = ""
                             payload_summary = None
                             if ev.payload and ev.payload.get("summary"):
                                 payload_summary = str(ev.payload["summary"])
-                            if payload_summary:
-                                lines = payload_summary.strip().splitlines()
-                                h = lines[0][:200] if lines else payload_summary[:200]
-                                handoff = f"\n{h}"
-                            elif task and task.result:
-                                lines = task.result.strip().splitlines()
-                                r = lines[0][:160] if lines else task.result[:160]
-                                handoff = f"\n{r}"
-                            msg = (
-                                f"✔ {board_tag}{tag}Kanban {sub['task_id']} verified complete"
-                                f" — {title}{handoff}"
-                            )
+                            summary = payload_summary or (task.result if task else "")
+                            msg = format_kanban_complete(summary)
                         elif kind == "control_needs_max":
                             reason = "human decision required"
                             if ev.payload and ev.payload.get("reason"):
-                                reason = str(ev.payload["reason"])[:240]
-                            msg = (
-                                f"⏸ {board_tag}{tag}Kanban {sub['task_id']} needs Max"
-                                f": {reason}"
-                            )
+                                reason = str(ev.payload["reason"])
+                            msg = format_kanban_blocked(reason)
                         else:
                             # Raw stop/retry/status events are intentionally
                             # silent. terminal_control_tick consumes them and
                             # emits one exact final decision later.
                             continue
-                        msg += f"\nTime: {_format_event_time(ev.created_at)}"
                         metadata: dict[str, Any] = {}
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
@@ -491,77 +460,10 @@ class GatewayKanbanWatchersMixin:
                             task and task.status in {"done", "archived"}
                             and any(ev.kind == "control_complete" for ev in d["events"])
                         )
-                        _WAKE_KINDS = ("control_complete", "control_needs_max")
-                        _wake_kinds = {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
-                        if _wake_kinds:
-                            try:
-                                _session_key = getattr(task, "session_id", None) or ""
-                                if _session_key:
-                                    _title = (task.title if task else sub["task_id"])[:120]
-                                    _assignee = task.assignee if task else ""
-                                    _parts = []
-                                    if "control_complete" in _wake_kinds:
-                                        _parts.append(t("gateway.kanban.wake.completed"))
-                                    if "control_needs_max" in _wake_kinds:
-                                        _parts.append(t("gateway.kanban.wake.blocked"))
-                                    _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
-                                    _synth = t(
-                                        "gateway.kanban.wake.message",
-                                        task_id=sub["task_id"],
-                                        status=_status,
-                                        title=_title,
-                                        assignee=_assignee,
-                                        board=board_slug,
-                                    )
-                                    from gateway.session import SessionSource
-                                    from gateway.platforms.base import MessageEvent, MessageType
-                                    # KNOWN LIMITATION (tracked follow-up): the
-                                    # subscription row does not persist the
-                                    # creator's chat_type, and it is not carried
-                                    # on the session-context bridge, so we cannot
-                                    # faithfully reconstruct the creator's real
-                                    # session key here. build_session_key() keys
-                                    # DMs (":dm:<chat_id>") on a wholly different
-                                    # shape from group/thread, so any hardcoded
-                                    # value mis-routes some creators. "group" is
-                                    # the least-surprising default for the
-                                    # dashboard/group flows this wake primarily
-                                    # serves; DM-originated creators are handled
-                                    # by the follow-up that stamps + persists
-                                    # chat_type end-to-end. handle_message()
-                                    # get_or_create_session's the target, so a
-                                    # mismatch degrades to "wake lands in a fresh
-                                    # group session" — never an exception.
-                                    _source = SessionSource(
-                                        platform=plat,
-                                        chat_id=sub["chat_id"],
-                                        chat_type="group",
-                                        thread_id=sub.get("thread_id") or None,
-                                        user_id=sub.get("user_id"),
-                                        profile=sub_profile or None,
-                                    )
-                                    _synth_event = MessageEvent(
-                                        text=_synth,
-                                        message_type=MessageType.TEXT,
-                                        source=_source,
-                                        internal=True,
-                                    )
-                                    await adapter.handle_message(_synth_event)
-                                    logger.info(
-                                        "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                                        sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
-                                    )
-                            except Exception as _wk_err:
-                                # Best-effort: the notification itself already
-                                # delivered and the cursor has advanced, so a
-                                # broken wake path must not wedge the tick — but
-                                # log at WARNING with a traceback rather than
-                                # DEBUG so a persistently-failing wake is visible
-                                # in normal logs instead of silently no-op'ing.
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
+                        # The notifier is the single user-facing delivery owner.
+                        # Do not inject a second synthetic agent turn after a
+                        # confirmed send: parent/orchestrator and fallback paths
+                        # observe the durable acknowledgement instead.
                         if task_terminal:
                             await asyncio.to_thread(
                                 self._kanban_unsub, sub, board_slug,

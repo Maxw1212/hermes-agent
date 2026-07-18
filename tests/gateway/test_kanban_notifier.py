@@ -10,9 +10,13 @@ from hermes_cli import kanban_db as kb
 class RecordingAdapter:
     def __init__(self):
         self.sent = []
+        self.handled = []
 
     async def send(self, chat_id, text, metadata=None):
         self.sent.append({"chat_id": chat_id, "text": text, "metadata": metadata or {}})
+
+    async def handle_message(self, event):
+        self.handled.append(event)
 
 
 class DisconnectedAdapters(dict):
@@ -46,7 +50,10 @@ def _make_runner(adapter):
 def _create_completed_subscription(summary="done once"):
     conn = kb.connect()
     try:
-        tid = kb.create_task(conn, title="notify once", assignee="worker")
+        tid = kb.create_task(
+            conn, title="notify once", assignee="worker",
+            session_id="origin-session",
+        )
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
         kb.complete_task(conn, tid, summary=summary)
         control = kb.terminal_control_tick(conn)
@@ -90,8 +97,11 @@ def test_kanban_notifier_dedupes_board_slugs_pointing_to_same_db(tmp_path, monke
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 
     assert len(adapter.sent) == 1
-    assert "Kanban" in adapter.sent[0]["text"]
-    assert tid in adapter.sent[0]["text"]
+    assert adapter.sent[0]["text"].startswith("✅ COMPLETE")
+    assert "WHAT WAS COMPLETED" in adapter.sent[0]["text"]
+    assert "NEXT STEPS / ACTION REQUIRED" in adapter.sent[0]["text"]
+    assert tid not in adapter.sent[0]["text"]
+    assert adapter.handled == []
 
 
 def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatch):
@@ -109,6 +119,8 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
 
     assert len(adapter1.sent) == 1
     assert adapter2.sent == []
+    assert adapter1.handled == []
+    assert adapter2.handled == []
 
 
 def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypatch):
@@ -173,8 +185,9 @@ def test_protocol_violation_is_silent_until_one_needs_max_decision(tmp_path, mon
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
     assert len(adapter.sent) == 1
-    assert tid in adapter.sent[0]["text"]
-    assert "needs Max" in adapter.sent[0]["text"]
+    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
+    assert tid not in adapter.sent[0]["text"]
+    assert "ACTION REQUIRED" in adapter.sent[0]["text"]
     assert adapter.sent[0]["chat_id"] == "-100-test"
     assert adapter.sent[0]["metadata"] == {"thread_id": "1102"}
 
@@ -317,7 +330,7 @@ def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_pat
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
     assert len(adapter.sent) == 1
-    assert "needs Max" in adapter.sent[0]["text"]
+    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
 
 
 def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypatch):

@@ -192,8 +192,8 @@ def test_cronjob_tool_create_does_not_require_prompt_when_no_agent(hermes_env):
 # ---------------------------------------------------------------------------
 
 
-def test_run_job_no_agent_success_returns_script_stdout(hermes_env):
-    """Happy path: script exits 0 with output, delivered verbatim."""
+def test_run_job_no_agent_success_normalizes_script_stdout(hermes_env):
+    """Non-empty watcher stdout becomes a safe action notice, never raw output."""
     from cron.jobs import create_job
     from cron.scheduler import run_job
 
@@ -208,6 +208,9 @@ def test_run_job_no_agent_success_returns_script_stdout(hermes_env):
     assert error is None
     assert "RAM 92% on host" in final_response
     assert "RAM 92% on host" in doc
+    assert final_response.startswith("⚠️ ACTION REQUIRED")
+    assert "The watcher made no changes." in final_response
+    assert final_response != "RAM 92% on host"
 
 
 def test_run_job_no_agent_empty_output_is_silent(hermes_env):
@@ -258,7 +261,8 @@ def test_run_job_no_agent_script_failure_delivers_error(hermes_env):
     assert success is False
     assert error is not None
     assert "oops" in final_response or "exited with code 3" in final_response
-    assert "Cron watchdog" in final_response  # alert header
+    assert final_response.startswith("❌ FAILED")
+    assert "No completion was recorded." in final_response
 
 
 def test_run_job_no_agent_never_invokes_aiagent(hermes_env):

@@ -77,6 +77,7 @@ import os
 import re
 import random
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1233,6 +1234,25 @@ CREATE TABLE IF NOT EXISTS task_runs (
     error               TEXT
 );
 
+-- Durable handles for work intentionally offloaded by a Kanban worker to a
+-- remote execution host. A local SSH client PID is not sufficient evidence:
+-- the remote process may survive the client/worker. Handles remain attached
+-- to the exact run and are reaped by terminal_control_tick after that run ends.
+CREATE TABLE IF NOT EXISTS kanban_remote_process_handles (
+    handle_id          TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL,
+    run_id             INTEGER NOT NULL,
+    provider           TEXT NOT NULL,
+    remote_pid         INTEGER NOT NULL,
+    remote_start_ticks INTEGER,
+    result_path        TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'active',
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    terminated_at      INTEGER,
+    last_error         TEXT
+);
+
 -- Durable requested resources and run-bound leases. Requests outlive attempts;
 -- leases exist only while their task run is active.
 CREATE TABLE IF NOT EXISTS task_resource_claims (
@@ -1293,6 +1313,8 @@ CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, c
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
+CREATE INDEX IF NOT EXISTS idx_remote_handles_run    ON kanban_remote_process_handles(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_remote_handles_task   ON kanban_remote_process_handles(task_id, status);
 CREATE INDEX IF NOT EXISTS idx_resource_claims_task  ON task_resource_claims(task_id);
 CREATE INDEX IF NOT EXISTS idx_resource_leases_run   ON resource_leases(run_id);
 CREATE INDEX IF NOT EXISTS idx_resource_leases_task  ON resource_leases(task_id);
@@ -6911,6 +6933,195 @@ def _terminal_control_mark_classified(
     _append_event(conn, task_id, "control_classified", payload, run_id=event.run_id)
 
 
+def register_remote_process_handle(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    provider: str,
+    remote_pid: int,
+    result_path: str,
+    remote_start_ticks: Optional[int] = None,
+) -> str:
+    """Durably attach one remote process/result handle to an active task run.
+
+    The first native provider is deliberately narrow: ``hermes-mini`` uses the
+    operator-owned SSH wrapper and never stores credentials or arbitrary remote
+    shell argv in SQLite. Registration is idempotent for the same remote
+    identity. A stale worker cannot attach a handle to a superseded run.
+    """
+    if provider != "hermes-mini":
+        raise ValueError("unsupported remote process provider")
+    if int(remote_pid) <= 1:
+        raise ValueError("remote_pid must be greater than 1")
+    if remote_start_ticks is not None and int(remote_start_ticks) <= 0:
+        raise ValueError("remote_start_ticks must be positive")
+    if not result_path.startswith("/") or "\n" in result_path or "\x00" in result_path:
+        raise ValueError("result_path must be an absolute remote path")
+    identity = f"{task_id}:{int(run_id)}:{provider}:{int(remote_pid)}:{remote_start_ticks or ''}:{result_path}"
+    handle_id = "rh_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    now = int(time.time())
+    with write_txn(conn):
+        active = conn.execute(
+            "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+            "WHERE t.id=? AND t.status='running' AND t.current_run_id=? "
+            "AND r.ended_at IS NULL",
+            (task_id, int(run_id)),
+        ).fetchone()
+        if not active:
+            raise RuntimeError("cannot register a remote handle for a stale or stopped run")
+        cur = conn.execute(
+            "INSERT INTO kanban_remote_process_handles "
+            "(handle_id, task_id, run_id, provider, remote_pid, remote_start_ticks, "
+            " result_path, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) "
+            "ON CONFLICT(handle_id) DO NOTHING",
+            (
+                handle_id, task_id, int(run_id), provider, int(remote_pid),
+                int(remote_start_ticks) if remote_start_ticks is not None else None,
+                result_path, now, now,
+            ),
+        )
+        if cur.rowcount == 1:
+            _append_event(
+                conn,
+                task_id,
+                "remote_handle_registered",
+                {
+                    "handle_id": handle_id,
+                    "provider": provider,
+                    "remote_pid": int(remote_pid),
+                    "result_path": result_path,
+                },
+                run_id=int(run_id),
+            )
+    return handle_id
+
+
+def _terminate_hermes_mini_handle(row: sqlite3.Row) -> tuple[bool, str]:
+    """Terminate one identity-checked remote process group via the stable wrapper."""
+    wrapper = os.environ.get(
+        "HERMES_KANBAN_HERMES_MINI_SSH", "/root/bin/hermes-mini-ssh"
+    )
+    pid = int(row["remote_pid"])
+    expected = row["remote_start_ticks"]
+    result_path = str(row["result_path"])
+    q_result = shlex.quote(result_path)
+    expected_text = str(int(expected)) if expected is not None else ""
+    script = f"""
+set -u
+pid={pid}
+expected={shlex.quote(expected_text)}
+result={q_result}
+if [ -f "$result" ]; then printf 'already_exited\\n'; exit 0; fi
+if [ ! -r "/proc/$pid/stat" ]; then printf 'already_exited\\n'; exit 0; fi
+stat=$(<"/proc/$pid/stat")
+tail=${{stat##*) }}
+set -- $tail
+current=${{20:-}}
+if [ -n "$expected" ] && [ "$current" != "$expected" ]; then
+  printf 'identity_mismatch\\n'; exit 3
+fi
+pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+if [ "$pgid" = "$pid" ]; then kill -TERM -- "-$pid" 2>/dev/null || true
+else kill -TERM "$pid" 2>/dev/null || true
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ ! -r "/proc/$pid/stat" ] && printf 'terminated\\n' && exit 0
+  sleep 1
+done
+if [ "$pgid" = "$pid" ]; then kill -KILL -- "-$pid" 2>/dev/null || true
+else kill -KILL "$pid" 2>/dev/null || true
+fi
+for _ in 1 2 3 4 5; do
+  [ ! -r "/proc/$pid/stat" ] && printf 'terminated_sigkill\\n' && exit 0
+  sleep 1
+done
+printf 'survived\\n'; exit 4
+""".strip()
+    try:
+        proc = subprocess.run(
+            [wrapper, script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"transport_error:{type(exc).__name__}"
+    state = (proc.stdout or "").strip().splitlines()[-1:] or [""]
+    detail = state[0][:80]
+    if proc.returncode == 0 and detail in {
+        "already_exited", "terminated", "terminated_sigkill"
+    }:
+        return True, detail
+    if detail == "identity_mismatch":
+        # Refuse to signal a recycled PID, but close the handle: our process is
+        # gone and the live PID belongs to something else.
+        return True, detail
+    return False, detail or f"remote_exit_{proc.returncode}"
+
+
+def reap_terminal_remote_process_handles(
+    conn: sqlite3.Connection,
+    *,
+    terminate_fn=None,
+) -> list[str]:
+    """Reap active remote handles whose exact run has ended.
+
+    Network calls happen outside SQLite write transactions. Each observed
+    result is then committed with a status CAS, so concurrent dispatcher ticks
+    cannot double-record successful cleanup. Failed transports remain active
+    and are retried on the next tick.
+    """
+    rows = conn.execute(
+        "SELECT h.* FROM kanban_remote_process_handles h "
+        "JOIN task_runs r ON r.id=h.run_id "
+        "WHERE h.status='active' AND r.ended_at IS NOT NULL "
+        "ORDER BY h.created_at, h.handle_id LIMIT 4"
+    ).fetchall()
+    cleaned: list[str] = []
+    runner = terminate_fn or _terminate_hermes_mini_handle
+    for row in rows:
+        ok, detail = runner(row)
+        now = int(time.time())
+        with write_txn(conn):
+            if ok:
+                cur = conn.execute(
+                    "UPDATE kanban_remote_process_handles SET status=?, updated_at=?, "
+                    "terminated_at=?, last_error=NULL WHERE handle_id=? AND status='active'",
+                    (
+                        "exited" if detail in {"already_exited", "identity_mismatch"} else "terminated",
+                        now, now, row["handle_id"],
+                    ),
+                )
+                if cur.rowcount == 1:
+                    cleaned.append(str(row["handle_id"]))
+                    _append_event(
+                        conn,
+                        str(row["task_id"]),
+                        "remote_handle_reaped",
+                        {"handle_id": row["handle_id"], "result": detail},
+                        run_id=int(row["run_id"]),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE kanban_remote_process_handles SET updated_at=?, last_error=? "
+                    "WHERE handle_id=? AND status='active'",
+                    (now, detail[:240], row["handle_id"]),
+                )
+                _append_event(
+                    conn,
+                    str(row["task_id"]),
+                    "remote_handle_reap_failed",
+                    {"handle_id": row["handle_id"], "error": detail[:120]},
+                    run_id=int(row["run_id"]),
+                )
+    return cleaned
+
+
 def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
     """Classify stopped work and take the deterministic next action.
 
@@ -6919,6 +7130,9 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
     preserved workspace and resource claims. NEEDS_MAX is reserved for explicit
     authorization/access/risk/cost/scope/acceptance boundaries.
     """
+    # Reap remote execution that outlived its exact run before classification
+    # can create or dispatch a continuation against the same resources.
+    reap_terminal_remote_process_handles(conn)
     result = TerminalControlResult()
     handled = _terminal_control_handled_event_ids(conn)
     placeholders = ",".join("?" for _ in _TERMINAL_CONTROL_SOURCE_KINDS)
@@ -6946,6 +7160,20 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
             continue
         task = get_task(conn, event.task_id)
         if task is None or task.status == "archived":
+            continue
+
+        # Never create/dispatch a continuation while remote work from the
+        # stopped run is still active. A failed transport remains
+        # AGENT_REMEDIABLE: its handle is retried at the start of every tick,
+        # and this source event intentionally remains unclassified until the
+        # exact remote identity has exited or been reaped.
+        active_remote = conn.execute(
+            "SELECT 1 FROM kanban_remote_process_handles "
+            "WHERE task_id=? AND status='active' "
+            "AND (? IS NULL OR run_id=?) LIMIT 1",
+            (task.id, event.run_id, event.run_id),
+        ).fetchone()
+        if active_remote:
             continue
 
         # A stop event belongs to exactly one run.  If another attempt has

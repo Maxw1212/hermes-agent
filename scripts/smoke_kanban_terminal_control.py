@@ -83,6 +83,9 @@ def main() -> int:
             "HERMES_KANBAN_RUN_ID",
             "HERMES_KANBAN_WORKSPACE",
             "HERMES_KANBAN_CLAIM_LOCK",
+            "HERMES_KANBAN_DB",
+            "HERMES_KANBAN_HOME",
+            "HERMES_KANBAN_WORKSPACES_ROOT",
         ):
             os.environ.pop(key, None)
         os.environ["HERMES_HOME"] = td

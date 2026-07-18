@@ -2,7 +2,10 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_diagnostics import compute_task_diagnostics
 
 
 def _latest_event(conn, task_id, kind):
@@ -252,3 +255,125 @@ def test_reclaim_targets_worker_process_group(monkeypatch):
     assert info["tree_signal"] is True
     assert info["process_group"] == 424242
     assert calls and calls[0][0] == 424242
+
+
+def test_remote_handle_is_idempotent_reaped_after_exact_run_and_rejects_stale():
+    calls = []
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="remote build", assignee="worker")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        run_id = task.current_run_id
+        first = kb.register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=run_id,
+            provider="hermes-mini",
+            remote_pid=424242,
+            remote_start_ticks=987654,
+            result_path="/tmp/hermes-result.json",
+        )
+        second = kb.register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=run_id,
+            provider="hermes-mini",
+            remote_pid=424242,
+            remote_start_ticks=987654,
+            result_path="/tmp/hermes-result.json",
+        )
+        assert first == second
+        assert conn.execute(
+            "SELECT COUNT(*) FROM kanban_remote_process_handles WHERE handle_id=?",
+            (first,),
+        ).fetchone()[0] == 1
+
+        kb.block_task(conn, task_id, reason="review-required: remote build stopped")
+        cleaned = kb.reap_terminal_remote_process_handles(
+            conn,
+            terminate_fn=lambda row: (calls.append(dict(row)) or (True, "terminated")),
+        )
+        assert cleaned == [first]
+        assert len(calls) == 1
+        row = conn.execute(
+            "SELECT status, terminated_at, last_error FROM kanban_remote_process_handles "
+            "WHERE handle_id=?",
+            (first,),
+        ).fetchone()
+        assert row["status"] == "terminated"
+        assert row["terminated_at"] is not None
+        assert row["last_error"] is None
+        assert kb.reap_terminal_remote_process_handles(
+            conn, terminate_fn=lambda _row: (_ for _ in ()).throw(AssertionError())
+        ) == []
+        with pytest.raises(RuntimeError, match="stale or stopped"):
+            kb.register_remote_process_handle(
+                conn,
+                task_id,
+                run_id=run_id,
+                provider="hermes-mini",
+                remote_pid=424243,
+                result_path="/tmp/late-result.json",
+            )
+
+
+def test_remote_handle_failed_transport_remains_active_for_retry(monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="remote retry", assignee="worker")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is not None
+        run_id = task.current_run_id
+        handle_id = kb.register_remote_process_handle(
+            conn,
+            task_id,
+            run_id=run_id,
+            provider="hermes-mini",
+            remote_pid=525252,
+            result_path="/tmp/retry-result.json",
+        )
+        kb.block_task(conn, task_id, reason="review-required: retry cleanup")
+        assert kb.reap_terminal_remote_process_handles(
+            conn, terminate_fn=lambda _row: (False, "transport_error:timeout")
+        ) == []
+        row = conn.execute(
+            "SELECT status, last_error FROM kanban_remote_process_handles WHERE handle_id=?",
+            (handle_id,),
+        ).fetchone()
+        assert row["status"] == "active"
+        assert row["last_error"] == "transport_error:timeout"
+        monkeypatch.setattr(
+            kb,
+            "_terminate_hermes_mini_handle",
+            lambda _row: (False, "transport_error:timeout"),
+        )
+        held = kb.terminal_control_tick(conn)
+        assert held.remediations_created == []
+        assert conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE idempotency_key=?",
+            (f"terminal-control:{task_id}",),
+        ).fetchone()[0] == 0
+        assert kb.reap_terminal_remote_process_handles(
+            conn, terminate_fn=lambda _row: (True, "already_exited")
+        ) == [handle_id]
+        released = kb.terminal_control_tick(conn)
+        assert len(released.remediations_created) == 1
+
+
+def test_remote_orphan_diagnostic_clears_after_reap_event():
+    task = {"id": "t_remote", "status": "blocked", "assignee": "worker"}
+    failed = {
+        "kind": "remote_handle_reap_failed",
+        "created_at": 100,
+        "payload": {"handle_id": "rh_test", "error": "transport_error:timeout"},
+    }
+    diagnostics = compute_task_diagnostics(task, [failed], [], now=101)
+    assert [item.kind for item in diagnostics] == ["orphan_remote_process"]
+    reaped = {
+        "kind": "remote_handle_reaped",
+        "created_at": 102,
+        "payload": {"handle_id": "rh_test", "result": "terminated"},
+    }
+    diagnostics = compute_task_diagnostics(task, [failed, reaped], [], now=103)
+    assert "orphan_remote_process" not in {item.kind for item in diagnostics}

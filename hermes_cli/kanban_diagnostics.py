@@ -1001,7 +1001,7 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
 
 
 def _rule_runtime_integrity(task, events, runs, now_ts, config):
-    """Surface live-worker reclaim deferrals and notifier send failures."""
+    """Surface local/remote process orphans and notifier send failures."""
     out = []
     deferred = [ev for ev in events if _event_kind(ev) == "reclaim_deferred"]
     if deferred:
@@ -1015,6 +1015,30 @@ def _rule_runtime_integrity(task, events, runs, now_ts, config):
             last_seen_at=_event_ts(ev),
             count=len(deferred),
             actions=_generic_recovery_actions(task, running=True),
+            data=_parse_payload(ev),
+        ))
+    remote_failures = [
+        ev for ev in events if _event_kind(ev) == "remote_handle_reap_failed"
+    ]
+    remote_closed = {
+        _parse_payload(ev).get("handle_id")
+        for ev in events if _event_kind(ev) == "remote_handle_reaped"
+    }
+    active_remote = [
+        ev for ev in remote_failures
+        if _parse_payload(ev).get("handle_id") not in remote_closed
+    ]
+    if active_remote:
+        ev = active_remote[-1]
+        out.append(Diagnostic(
+            kind="orphan_remote_process",
+            severity="critical",
+            title="Remote worker process survived terminal cleanup",
+            detail="A durable remote process handle could not be terminated and will be retried on the next control tick.",
+            first_seen_at=_event_ts(active_remote[0]),
+            last_seen_at=_event_ts(ev),
+            count=len(active_remote),
+            actions=_generic_recovery_actions(task, running=False),
             data=_parse_payload(ev),
         ))
     failed = [ev for ev in events if _event_kind(ev) == "notification_delivery_failed"]
@@ -1103,6 +1127,7 @@ def compute_resource_diagnostics(conn, *, now: Optional[int] = None) -> dict[str
 # rules are added.
 DIAGNOSTIC_KINDS = (
     "orphan_worker_process",
+    "orphan_remote_process",
     "notification_delivery_failed",
     "hallucinated_cards",
     "triage_aux_unavailable",

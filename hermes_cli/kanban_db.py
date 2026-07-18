@@ -915,6 +915,8 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    resources: list[dict] = field(default_factory=list)
+    resource_wait_reason: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1231,6 +1233,25 @@ CREATE TABLE IF NOT EXISTS task_runs (
     error               TEXT
 );
 
+-- Durable requested resources and run-bound leases. Requests outlive attempts;
+-- leases exist only while their task run is active.
+CREATE TABLE IF NOT EXISTS task_resource_claims (
+    task_id       TEXT NOT NULL,
+    resource      TEXT NOT NULL,
+    mode          TEXT NOT NULL CHECK(mode IN ('shared', 'exclusive')),
+    source        TEXT NOT NULL DEFAULT 'explicit',
+    PRIMARY KEY (task_id, resource)
+);
+CREATE TABLE IF NOT EXISTS resource_leases (
+    resource      TEXT NOT NULL,
+    mode          TEXT NOT NULL CHECK(mode IN ('shared', 'exclusive')),
+    task_id       TEXT NOT NULL,
+    run_id        INTEGER NOT NULL,
+    acquired_at   INTEGER NOT NULL,
+    expires_at    INTEGER,
+    PRIMARY KEY (resource, task_id, run_id)
+);
+
 -- Files attached to a task (PDFs, images, source documents). The blob
 -- lives on disk under ``attachments_root(board)/<task_id>/<stored_name>``;
 -- this row carries metadata + the absolute ``stored_path`` so the
@@ -1272,6 +1293,9 @@ CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, c
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
+CREATE INDEX IF NOT EXISTS idx_resource_claims_task  ON task_resource_claims(task_id);
+CREATE INDEX IF NOT EXISTS idx_resource_leases_run   ON resource_leases(run_id);
+CREATE INDEX IF NOT EXISTS idx_resource_leases_task  ON resource_leases(task_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
 """
@@ -2099,6 +2123,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         )
 
     _rebuild_drifted_tables(conn)
+    # Claims and the leases derived from them must become visible atomically.
+    # Otherwise a dispatcher can observe a migrated running task's claim before
+    # its current run has a lease (or vice versa) and admit conflicting work.
+    migration_txn = contextlib.nullcontext(conn) if conn.in_transaction else write_txn(conn)
+    with migration_txn:
+        _backfill_inferred_workspace_claims(conn)
+        _backfill_active_resource_leases(conn)
 
 
 # Legacy DBs defined these tables with a ``TEXT PRIMARY KEY`` id (or, for
@@ -2345,6 +2376,421 @@ def write_txn(conn: sqlite3.Connection):
 
 
 # ---------------------------------------------------------------------------
+# Resource claims
+# ---------------------------------------------------------------------------
+
+RESOURCE_MODES = frozenset({"shared", "exclusive"})
+_RESOURCE_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def normalize_resource_name(value: str) -> str:
+    original = str(value or "")
+    raw = original.strip()
+    if not raw or len(raw) > 1024:
+        raise ValueError("resource name is empty or too long")
+    if ":" not in raw:
+        raise ValueError(f"malformed resource {raw!r}: expected kind:value")
+    kind, target_unstripped = raw.split(":", 1)
+    kind, target = kind.strip().lower(), target_unstripped.strip()
+    if not _RESOURCE_KIND_RE.fullmatch(kind) or not target:
+        raise ValueError(f"malformed resource {raw!r}")
+    if kind in {"repo", "worktree", "dir"}:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+            raise ValueError("resource paths must not contain control characters")
+        path = Path(os.path.expanduser(target))
+        if not path.is_absolute():
+            raise ValueError(f"{kind} resource path must be absolute: {target!r}")
+        target = os.path.realpath(os.path.normpath(str(path)))
+    else:
+        if original != original.strip():
+            raise ValueError("non-path resource names may not have surrounding spaces")
+        if target_unstripped != target_unstripped.strip():
+            raise ValueError("resource hierarchy may not have surrounding spaces")
+        if len(target) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+            raise ValueError("resource hierarchy is too long or contains control characters")
+        if any(marker in target for marker in ("@", "=", "?", "#", "/", "\\")) or "://" in target:
+            raise ValueError("resource hierarchy looks like a URL, credential, or path")
+        parts = target.split(":")
+        if any(not part or part != part.strip() for part in parts):
+            raise ValueError("resource hierarchy contains an empty or space-padded segment")
+        segment_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+        if any(not segment_re.fullmatch(part) for part in parts):
+            raise ValueError("resource hierarchy contains an invalid segment")
+        target = ":".join(part.lower() for part in parts)
+    return f"{kind}:{target}"
+
+
+def normalize_resource_claims(values: Iterable[Any]) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    positions: dict[str, int] = {}
+    for value in values:
+        if isinstance(value, str):
+            resource, mode = value, "exclusive"
+        elif isinstance(value, dict):
+            resource = value.get("resource", value.get("name"))
+            mode = str(value.get("mode", "exclusive")).strip().lower()
+        else:
+            raise ValueError("resources must be strings or {resource, mode} objects")
+        resource = normalize_resource_name(resource)
+        mode = {"read": "shared", "write": "exclusive"}.get(mode, mode)
+        if mode not in RESOURCE_MODES:
+            raise ValueError(f"invalid resource mode {mode!r}")
+        item = (resource, mode, "explicit")
+        if resource in positions:
+            idx = positions[resource]
+            if out[idx][1] == "shared" and mode == "exclusive":
+                out[idx] = item
+        else:
+            positions[resource] = len(out)
+            out.append(item)
+    return out
+
+
+def infer_workspace_resource(workspace_kind: str, workspace_path: Optional[str]) -> Optional[str]:
+    if workspace_kind not in {"dir", "worktree"} or not workspace_path:
+        return None
+    path = os.path.realpath(os.path.normpath(os.path.expanduser(str(workspace_path))))
+    if not os.path.isabs(path):
+        return None
+    if workspace_kind == "worktree":
+        return normalize_resource_name(f"worktree:{path}")
+    top = _git_toplevel_for_mutable_dir(Path(path))
+    return normalize_resource_name(f"repo:{top or Path(path)}")
+
+
+def _git_toplevel_for_mutable_dir(path: Path) -> Optional[Path]:
+    """Resolve Git ownership even when a requested directory is not created yet.
+
+    Git's ``-C`` requires an existing directory.  Walk only as far as the
+    filesystem root, resolve the nearest existing ancestor (including any
+    symlinks), and probe that directory.  An existing file is never passed to
+    ``git -C``; its parent is the containing directory.
+    """
+    current = path
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+    try:
+        current = current.resolve()
+    except OSError:
+        current = Path(os.path.realpath(str(current)))
+    if not current.is_dir():
+        current = current.parent
+    return _git_toplevel(current)
+
+
+def _deterministic_worktree_path(task_id: str, workspace_path: Optional[str]) -> Optional[str]:
+    """Return the final per-task target when *workspace_path* is a repo anchor."""
+    if not workspace_path:
+        return workspace_path
+    requested = Path(workspace_path).expanduser()
+    if not requested.is_absolute():
+        return workspace_path
+    resolved = requested.resolve(strict=False)
+    # An existing linked checkout is already a concrete target, even though
+    # git reports it as the top level of its own work tree.
+    if requested.exists() and _is_linked_worktree_checkout(requested):
+        return str(resolved)
+    repo_root = _git_toplevel(requested)
+    if repo_root is not None and resolved == repo_root:
+        return str(repo_root / ".worktrees" / task_id)
+    return str(resolved)
+
+
+def _workspace_claim_error(
+    conn: sqlite3.Connection, task_id: str, *, require_claim: bool = True
+) -> Optional[str]:
+    """Return why a mutable historical workspace is unsafe to claim."""
+    row = conn.execute(
+        "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if not row or row["workspace_kind"] not in {"dir", "worktree"}:
+        return None
+    try:
+        inferred = infer_workspace_resource(row["workspace_kind"], row["workspace_path"])
+    except Exception as exc:
+        return str(exc)
+    if not inferred:
+        return "mutable workspace has no valid absolute workspace_path"
+    if not require_claim:
+        return None
+    claim = conn.execute(
+        "SELECT mode FROM task_resource_claims WHERE task_id = ? AND resource = ?",
+        (task_id, inferred),
+    ).fetchone()
+    if not claim or claim["mode"] != "exclusive":
+        return "mutable workspace is missing its inferred exclusive resource claim"
+    return None
+
+
+def _backfill_inferred_workspace_claims(conn: sqlite3.Connection) -> None:
+    """Idempotently protect mutable tasks created before resource locking."""
+    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if not {"id", "workspace_kind", "workspace_path"} <= task_columns:
+        return
+    claims_exist = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resource_claims'"
+    ).fetchone()
+    if not claims_exist:
+        return
+    rows = conn.execute(
+        "SELECT id, workspace_kind, workspace_path FROM tasks "
+        "WHERE workspace_kind IN ('dir', 'worktree') AND workspace_path IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            inferred = infer_workspace_resource(row["workspace_kind"], row["workspace_path"])
+            if not inferred:
+                continue
+            existing = conn.execute(
+                "SELECT mode FROM task_resource_claims WHERE task_id = ? AND resource = ?",
+                (row["id"], inferred),
+            ).fetchone()
+            if existing:
+                if existing["mode"] != "exclusive":
+                    conn.execute(
+                        "UPDATE task_resource_claims SET mode = 'exclusive', source = 'inferred' "
+                        "WHERE task_id = ? AND resource = ?",
+                        (row["id"], inferred),
+                    )
+            else:
+                conn.execute(
+                    "INSERT INTO task_resource_claims(task_id, resource, mode, source) "
+                    "VALUES (?, ?, 'exclusive', 'inferred')",
+                    (row["id"], inferred),
+                )
+        except Exception:
+            _log.warning(
+                "kanban migration: task %s has malformed %s workspace_path %r; "
+                "task will remain unclaimable until repaired",
+                row["id"], row["workspace_kind"], row["workspace_path"],
+                exc_info=True,
+            )
+
+
+def _backfill_active_resource_leases(conn: sqlite3.Connection) -> None:
+    """Idempotently lease all claims held by pre-resource active runs.
+
+    Deliberately do not resolve conflicts here: overlapping runs may already
+    exist on an upgraded board, and retaining every lease both blocks further
+    conflicting dispatch and lets integrity diagnostics expose the overlap.
+    """
+    required_tables = {"tasks", "task_runs", "task_resource_claims", "resource_leases"}
+    existing_tables = {
+        row["name"] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if not required_tables <= existing_tables:
+        return
+
+    active_runs = conn.execute(
+        """SELECT t.id AS task_id, r.id AS run_id,
+                  r.started_at, COALESCE(r.claim_expires, t.claim_expires) AS expires_at
+             FROM tasks t
+             JOIN task_runs r ON r.id = t.current_run_id
+            WHERE t.status = 'running' AND r.ended_at IS NULL
+            ORDER BY t.id, r.id"""
+    ).fetchall()
+    for run in active_runs:
+        before = conn.total_changes
+        conn.execute(
+            """INSERT OR IGNORE INTO resource_leases(
+                       resource, mode, task_id, run_id, acquired_at, expires_at
+                   )
+                   SELECT resource, mode, task_id, ?, ?, ?
+                     FROM task_resource_claims
+                    WHERE task_id = ?""",
+            (
+                int(run["run_id"]), int(run["started_at"]), run["expires_at"],
+                run["task_id"],
+            ),
+        )
+        if conn.total_changes == before:
+            continue
+        resources = list_task_resources(conn, run["task_id"])
+        _append_event(
+            conn, run["task_id"], "resource_acquired",
+            {"resources": resources, "source": "migration"},
+            run_id=int(run["run_id"]),
+        )
+
+
+def list_task_resources(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    return [dict(row) for row in conn.execute(
+        "SELECT resource, mode, source FROM task_resource_claims WHERE task_id = ? ORDER BY resource", (task_id,)
+    )]
+
+
+def list_active_resource_leases(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(row) for row in conn.execute(
+        "SELECT resource, mode, task_id, run_id, acquired_at, expires_at FROM resource_leases ORDER BY resource, run_id"
+    )]
+
+
+def resource_conflicts(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        """SELECT c.resource, c.mode AS requested_mode, l.mode AS held_mode,
+                  l.task_id AS holder_task_id, l.run_id AS holder_run_id
+             FROM task_resource_claims c JOIN resource_leases l USING(resource)
+            WHERE c.task_id = ? AND l.task_id != ?
+              AND (c.mode = 'exclusive' OR l.mode = 'exclusive')
+            ORDER BY c.resource, l.run_id""", (task_id, task_id)
+    )]
+
+
+def resource_wait_reason(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    conflicts = resource_conflicts(conn, task_id)
+    if not conflicts:
+        return None
+    c = conflicts[0]
+    return f"waiting for {c['resource']} held by {c['holder_task_id']} (run {c['holder_run_id']})"
+
+
+def _record_resource_wait_changed(conn: sqlite3.Connection, task_id: str, conflicts: list[dict], *, source_status: Optional[str] = None) -> None:
+    payload = {"conflicts": conflicts}
+    if source_status:
+        payload["source_status"] = source_status
+    signature = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='resource_wait' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row and row["payload"]:
+        try:
+            previous = json.dumps(json.loads(row["payload"]), sort_keys=True, separators=(",", ":"))
+            # A later acquire/release means this is a new wait episode even if
+            # the same holder/resource tuple recurs.
+            last_wait_id = conn.execute("SELECT MAX(id) n FROM task_events WHERE task_id=? AND kind='resource_wait'", (task_id,)).fetchone()["n"]
+            later = conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND id>? AND kind IN ('resource_acquired','resource_released')", (task_id, last_wait_id)).fetchone()
+            if previous == signature and not later:
+                return
+        except Exception:
+            pass
+    _append_event(conn, task_id, "resource_wait", payload)
+
+
+def list_resource_waiters(conn: sqlite3.Connection) -> list[dict]:
+    result = []
+    for row in conn.execute("SELECT id FROM tasks WHERE status IN ('ready', 'review') ORDER BY priority DESC, created_at"):
+        conflicts = resource_conflicts(conn, row["id"])
+        if conflicts:
+            result.append({"task_id": row["id"], "wait_reason": resource_wait_reason(conn, row["id"]), "conflicts": conflicts})
+    return result
+
+
+def resource_integrity_diagnostics(conn: sqlite3.Connection, *, now: Optional[int] = None) -> list[dict]:
+    """Board-wide, read-only lease invariants for operators and audits."""
+    now = int(time.time()) if now is None else int(now)
+    out: list[dict] = []
+    for row in conn.execute(
+        "SELECT id, workspace_kind, workspace_path FROM tasks "
+        "WHERE workspace_kind IN ('dir', 'worktree')"
+    ):
+        error = _workspace_claim_error(conn, row["id"])
+        if error:
+            out.append({"kind": "malformed_workspace_resource", "task_id": row["id"],
+                        "workspace_kind": row["workspace_kind"],
+                        "workspace_path": row["workspace_path"], "error": error})
+    for lease in list_active_resource_leases(conn):
+        task = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (lease["task_id"],)).fetchone()
+        run = conn.execute("SELECT status, ended_at FROM task_runs WHERE id = ?", (lease["run_id"],)).fetchone()
+        if lease["expires_at"] is not None and int(lease["expires_at"]) < now:
+            out.append({"kind": "stale_resource_lease", **lease})
+        if not task or task["status"] != "running" or task["current_run_id"] != lease["run_id"] or not run or run["ended_at"] is not None:
+            out.append({"kind": "terminal_task_resource_lease", **lease})
+    for row in conn.execute("SELECT id, current_run_id FROM tasks WHERE status = 'running'"):
+        needed = conn.execute("SELECT COUNT(*) n FROM task_resource_claims WHERE task_id = ?", (row["id"],)).fetchone()["n"]
+        held = conn.execute("SELECT COUNT(*) n FROM resource_leases WHERE task_id = ? AND run_id = ?", (row["id"], row["current_run_id"])).fetchone()["n"] if row["current_run_id"] else 0
+        if needed != held:
+            out.append({"kind": "running_task_missing_resource_leases", "task_id": row["id"], "required": needed, "held": held})
+    claims = conn.execute("SELECT task_id, resource, mode FROM task_resource_claims").fetchall()
+    for claim in claims:
+        try:
+            if normalize_resource_name(claim["resource"]) != claim["resource"] or claim["mode"] not in RESOURCE_MODES:
+                raise ValueError
+        except Exception:
+            out.append({"kind": "malformed_resource", **dict(claim)})
+    leases = list_active_resource_leases(conn)
+    for i, left in enumerate(leases):
+        for right in leases[i + 1:]:
+            if left["resource"] == right["resource"] and (left["mode"] == "exclusive" or right["mode"] == "exclusive"):
+                out.append({"kind": "concurrent_resource_conflict", "resource": left["resource"], "left": left, "right": right})
+    return out
+
+
+def _recover_stale_resource_leases_locked(conn: sqlite3.Connection) -> int:
+    """Remove only leases whose task/run ownership invariant is broken."""
+    rows = conn.execute(
+        """SELECT l.resource, l.mode, l.task_id, l.run_id,
+                  t.status AS task_status, t.current_run_id,
+                  r.ended_at AS run_ended_at, r.id AS run_exists
+             FROM resource_leases l
+             LEFT JOIN tasks t ON t.id = l.task_id
+             LEFT JOIN task_runs r ON r.id = l.run_id
+            WHERE t.id IS NULL
+               OR t.status != 'running'
+               OR t.current_run_id IS NULL
+               OR t.current_run_id != l.run_id
+               OR r.id IS NULL
+               OR r.ended_at IS NOT NULL
+            ORDER BY l.task_id, l.run_id, l.resource"""
+    ).fetchall()
+    grouped: dict[tuple[str, int], list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault((row["task_id"], int(row["run_id"])), []).append(row)
+    removed = 0
+    for (task_id, run_id), leases in grouped.items():
+        for lease in leases:
+            cur = conn.execute(
+                "DELETE FROM resource_leases WHERE resource=? AND task_id=? AND run_id=?",
+                (lease["resource"], task_id, run_id),
+            )
+            removed += cur.rowcount
+        task_exists = conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task_exists:
+            first = leases[0]
+            _append_event(
+                conn, task_id, "resource_lease_recovered",
+                {
+                    "run_id": run_id,
+                    "resources": [{"resource": r["resource"], "mode": r["mode"]} for r in leases],
+                    "task_status": first["task_status"],
+                    "current_run_id": first["current_run_id"],
+                    "run_ended_at": first["run_ended_at"],
+                    "reason": "task_run_ownership_mismatch",
+                },
+                run_id=run_id,
+            )
+    return removed
+
+
+def recover_stale_resource_leases(conn: sqlite3.Connection) -> int:
+    """Safely recover orphan/terminal/mismatched leases.
+
+    Expiry alone is deliberately ignored: an expired lease belonging to an
+    otherwise-active current run remains owned by the task claim lifecycle.
+    """
+    if conn.in_transaction:
+        return _recover_stale_resource_leases_locked(conn)
+    with write_txn(conn):
+        return _recover_stale_resource_leases_locked(conn)
+
+
+def _acquire_resource_leases(conn: sqlite3.Connection, task_id: str, run_id: int, expires: int) -> None:
+    conn.execute(
+        """INSERT INTO resource_leases(resource, mode, task_id, run_id, acquired_at, expires_at)
+           SELECT resource, mode, task_id, ?, ?, ? FROM task_resource_claims WHERE task_id = ?""",
+        (run_id, int(time.time()), expires, task_id),
+    )
+    resources = list_task_resources(conn, task_id)
+    if resources:
+        _append_event(conn, task_id, "resource_acquired", {"resources": resources}, run_id=run_id)
+
+
+# ---------------------------------------------------------------------------
 # ID generation
 # ---------------------------------------------------------------------------
 
@@ -2408,6 +2854,7 @@ def create_task(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
+    resources: Optional[Iterable[Any]] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2448,6 +2895,8 @@ def create_task(
         branch_name = str(branch_name).strip() or None
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
+
+    resource_claims = normalize_resource_claims(resources or ())
 
     # Resolve an optional first-class Project link. A project-linked task is
     # anchored to the project's primary repo as a git worktree, so its branch
@@ -2574,9 +3023,22 @@ def create_task(
         if board_default:
             workspace_path = str(board_default)
 
+    # Keep the resolved caller inputs immutable across task-id retries.  Every
+    # candidate derives its concrete worktree, branch, and inferred claim from
+    # these values so an id collision cannot leak the failed id into the task
+    # that is eventually inserted.
+    requested_workspace_kind = workspace_kind
+    requested_workspace_path = workspace_path
+    requested_branch_name = branch_name
+    explicit_resource_claims = tuple(resource_claims)
+
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id()
+        candidate_workspace_kind = requested_workspace_kind
+        candidate_workspace_path = requested_workspace_path
+        candidate_branch_name = requested_branch_name
+        candidate_resource_claims = list(explicit_resource_claims)
         try:
             with write_txn(conn):
                 # Determine task status from parent status, unless the caller
@@ -2615,19 +3077,40 @@ def create_task(
                 # plus a deterministic branch (project slug + task id). Together
                 # these kill the random ``wt/<task-id>`` worker fallback and the
                 # unanchored ``.worktrees/<id>`` under the dispatcher's cwd.
-                if project_obj is not None and workspace_kind == "worktree":
-                    if project_repo and not workspace_path:
-                        workspace_path = os.path.join(
+                if project_obj is not None and candidate_workspace_kind == "worktree":
+                    if project_repo and not candidate_workspace_path:
+                        candidate_workspace_path = os.path.join(
                             project_repo, ".worktrees", task_id
                         )
-                    if not branch_name:
+                    if not candidate_branch_name:
                         # _pdb was imported above when project_obj was resolved.
                         try:
-                            branch_name = _pdb.branch_name_for(
+                            candidate_branch_name = _pdb.branch_name_for(
                                 project_obj, task_id, title=title or ""
                             )
                         except Exception:
-                            branch_name = None
+                            candidate_branch_name = None
+
+                # A repo-root worktree path is an anchor, not the checkout the
+                # worker will mutate. Persist and claim the deterministic final
+                # target from the outset so sibling tasks do not serialize on
+                # the repository root.
+                if candidate_workspace_kind == "worktree":
+                    candidate_workspace_path = _deterministic_worktree_path(
+                        task_id, candidate_workspace_path
+                    )
+
+                inferred = infer_workspace_resource(
+                    candidate_workspace_kind, candidate_workspace_path
+                )
+                if inferred:
+                    for idx, (resource, mode, _source) in enumerate(candidate_resource_claims):
+                        if resource == inferred:
+                            if mode != "exclusive":
+                                candidate_resource_claims[idx] = (inferred, "exclusive", "inferred")
+                            break
+                    else:
+                        candidate_resource_claims.append((inferred, "exclusive", "inferred"))
 
                 conn.execute(
                     """
@@ -2648,9 +3131,9 @@ def create_task(
                         priority,
                         created_by,
                         now,
-                        workspace_kind,
-                        workspace_path,
-                        branch_name,
+                        candidate_workspace_kind,
+                        candidate_workspace_path,
+                        candidate_branch_name,
                         project_id,
                         tenant,
                         idempotency_key,
@@ -2667,6 +3150,11 @@ def create_task(
                         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
                         (pid, task_id),
                     )
+                for resource, mode, source in candidate_resource_claims:
+                    conn.execute(
+                        "INSERT INTO task_resource_claims(task_id, resource, mode, source) VALUES (?, ?, ?, ?)",
+                        (task_id, resource, mode, source),
+                    )
                 _append_event(
                     conn,
                     task_id,
@@ -2676,9 +3164,13 @@ def create_task(
                         "status": task_status,
                         "parents": list(parents),
                         "tenant": tenant,
-                        "branch_name": branch_name,
+                        "branch_name": candidate_branch_name,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
+                        "resources": [
+                            {"resource": r, "mode": m, "source": s}
+                            for r, m, s in candidate_resource_claims
+                        ] or None,
                     },
                 )
             return task_id
@@ -3284,10 +3776,66 @@ def _end_run(
             run_id,
         ),
     )
+    leased = [dict(r) for r in conn.execute(
+        "SELECT resource, mode FROM resource_leases WHERE run_id=? ORDER BY resource", (run_id,)
+    )]
     conn.execute(
         "UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,),
     )
+    conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+    if leased:
+        _append_event(conn, task_id, "resource_released", {"resources": leased, "outcome": outcome}, run_id=run_id)
     return run_id
+
+
+def abort_claim_setup(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    claim_lock: str,
+    source_status: str,
+    reason: str,
+) -> bool:
+    """Close a newly claimed run whose workspace setup could not complete.
+
+    The run id and lock are both required as a compare-and-swap guard.  This
+    keeps a delayed setup error from reclaiming a newer attempt.  ``reason``
+    must be a controlled, non-sensitive diagnostic code rather than raw
+    exception text.
+    """
+    if source_status not in {"ready", "review"}:
+        raise ValueError("claim setup source_status must be ready or review")
+    if not reason or len(reason) > 120 or not re.fullmatch(r"[a-z0-9_]+", reason):
+        raise ValueError("claim setup reason must be a short diagnostic code")
+
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
+            "worker_pid=NULL WHERE id=? AND status='running' "
+            "AND current_run_id=? AND claim_lock=?",
+            (source_status, task_id, int(run_id), claim_lock),
+        )
+        if cur.rowcount != 1:
+            return False
+        closed_run_id = _end_run(
+            conn,
+            task_id,
+            outcome="reclaimed",
+            status="reclaimed",
+            error=reason,
+            metadata={"reason": reason, "source_status": source_status},
+        )
+        if closed_run_id != int(run_id):
+            raise RuntimeError("claim setup cleanup closed an unexpected run")
+        _append_event(
+            conn,
+            task_id,
+            "claim_setup_failed",
+            {"reason": reason, "source_status": source_status},
+            run_id=closed_run_id,
+        )
+        return True
 
 
 def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
@@ -3497,6 +4045,7 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        recover_stale_resource_leases(conn)
         # Structural invariant: never transition ready -> running while any
         # parent is not yet 'done'. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -3542,6 +4091,18 @@ def claim_task(
                 """,
                 (now, int(stale["current_run_id"])),
             )
+            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (int(stale["current_run_id"]),))
+        workspace_claim_error = _workspace_claim_error(conn, task_id)
+        if workspace_claim_error:
+            _append_event(conn, task_id, "claim_rejected", {
+                "reason": "invalid_workspace_resource",
+                "detail": workspace_claim_error,
+            })
+            return None
+        conflicts = resource_conflicts(conn, task_id)
+        if conflicts:
+            _record_resource_wait_changed(conn, task_id, conflicts)
+            return None
         cur = conn.execute(
             """
             UPDATE tasks
@@ -3583,6 +4144,7 @@ def claim_task(
             ),
         )
         run_id = run_cur.lastrowid
+        _acquire_resource_leases(conn, task_id, int(run_id), expires)
         conn.execute(
             "UPDATE tasks SET current_run_id = ? WHERE id = ?",
             (run_id, task_id),
@@ -3626,6 +4188,18 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        recover_stale_resource_leases(conn)
+        workspace_claim_error = _workspace_claim_error(conn, task_id)
+        if workspace_claim_error:
+            _append_event(conn, task_id, "claim_rejected", {
+                "reason": "invalid_workspace_resource",
+                "detail": workspace_claim_error,
+            })
+            return None
+        conflicts = resource_conflicts(conn, task_id)
+        if conflicts:
+            _record_resource_wait_changed(conn, task_id, conflicts, source_status="review")
+            return None
         cur = conn.execute(
             """
             UPDATE tasks
@@ -3665,6 +4239,7 @@ def claim_review_task(
             ),
         )
         run_id = run_cur.lastrowid
+        _acquire_resource_leases(conn, task_id, int(run_id), expires)
         conn.execute(
             "UPDATE tasks SET current_run_id = ? WHERE id = ?",
             (run_id, task_id),
@@ -3705,6 +4280,7 @@ def heartbeat_claim(
                     "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
                     (expires, run_id),
                 )
+                conn.execute("UPDATE resource_leases SET expires_at = ? WHERE run_id = ?", (expires, run_id))
             return True
         return False
 
@@ -3785,6 +4361,7 @@ def release_stale_claims(
                         "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
                         (new_expires, run_id),
                     )
+                    conn.execute("UPDATE resource_leases SET expires_at=? WHERE run_id=?", (new_expires, run_id))
                 _append_event(
                     conn, row["id"], "claim_extended",
                     {
@@ -5216,6 +5793,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                 """,
                 (now, int(stale["current_run_id"])),
             )
+            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (int(stale["current_run_id"]),))
         # Re-gate on parent completion before flipping 'blocked' back to
         # 'ready'. Unconditionally setting status='ready' here bypasses the
         # parent-completion invariant (the dispatcher trusts that column);
@@ -5586,6 +6164,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
             outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
+        conn.execute("DELETE FROM resource_leases WHERE task_id = ?", (task_id,))
         _append_event(conn, task_id, "archived", None, run_id=run_id)
     # ``archived`` parents no longer block children, same as ``done``.
     # Promote newly-unblocked dependents immediately instead of waiting
@@ -5615,6 +6194,8 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM resource_leases WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM task_resource_claims WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return cur.rowcount == 1
@@ -5638,6 +6219,8 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM resource_leases WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM task_resource_claims WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
     recompute_ready(conn)
     return True
@@ -5928,10 +6511,90 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     raise ValueError(f"unknown workspace_kind: {kind}")
 
 
+class WorkspaceResourceConflict(RuntimeError):
+    """A resolved mutable workspace is leased by another active run."""
+
+
 def set_workspace_path(
     conn: sqlite3.Connection, task_id: str, path: Path | str
 ) -> None:
     with write_txn(conn):
+        row = conn.execute(
+            "SELECT workspace_kind, workspace_path, status, current_run_id "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            return
+        kind = row["workspace_kind"]
+        old_resource = infer_workspace_resource(kind, row["workspace_path"])
+        new_resource = infer_workspace_resource(kind, str(path))
+
+        if kind in {"dir", "worktree"} and not new_resource:
+            raise ValueError("mutable workspace must have a valid absolute workspace_path")
+
+        if kind in {"dir", "worktree"} and new_resource:
+            # The exact workspace resource is always an inferred exclusive
+            # claim, even when a textual path normalization keeps the same
+            # resource key.
+            conn.execute(
+                "INSERT INTO task_resource_claims(task_id, resource, mode, source) "
+                "VALUES (?, ?, 'exclusive', 'inferred') "
+                "ON CONFLICT(task_id, resource) DO UPDATE SET "
+                "mode='exclusive', source='inferred'",
+                (task_id, new_resource),
+            )
+
+        if new_resource != old_resource and new_resource:
+            run_id = row["current_run_id"] if row["status"] == "running" else None
+            if run_id is not None:
+                conflict = conn.execute(
+                    "SELECT 1 FROM resource_leases WHERE resource = ? AND task_id != ? "
+                    "AND (mode = 'exclusive' OR ? = 'exclusive') LIMIT 1",
+                    (new_resource, task_id, "exclusive"),
+                ).fetchone()
+                if conflict:
+                    raise WorkspaceResourceConflict(
+                        "cannot move active workspace lease: resource is leased"
+                    )
+
+            if run_id is not None:
+                lease = conn.execute(
+                    "SELECT acquired_at, expires_at FROM resource_leases "
+                    "WHERE task_id=? AND run_id=? ORDER BY acquired_at LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+                acquired_at = lease["acquired_at"] if lease else int(time.time())
+                expires_at = lease["expires_at"] if lease else conn.execute(
+                    "SELECT claim_expires FROM tasks WHERE id=?", (task_id,)
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO resource_leases(resource, mode, task_id, run_id, acquired_at, expires_at) "
+                    "VALUES (?, 'exclusive', ?, ?, ?, ?) "
+                    "ON CONFLICT(resource, task_id, run_id) DO UPDATE SET mode='exclusive'",
+                    (new_resource, task_id, run_id, acquired_at, expires_at),
+                )
+
+            # Only the prior inferred workspace claim/lease is replaced;
+            # unrelated explicit resources survive path changes.
+            if old_resource:
+                old_claim = conn.execute(
+                    "SELECT source FROM task_resource_claims WHERE task_id=? AND resource=?",
+                    (task_id, old_resource),
+                ).fetchone()
+                if old_claim and old_claim["source"] == "inferred":
+                    if run_id is not None:
+                        conn.execute(
+                            "DELETE FROM resource_leases WHERE task_id=? AND run_id=? AND resource=?",
+                            (task_id, run_id, old_resource),
+                        )
+                    conn.execute(
+                        "DELETE FROM task_resource_claims WHERE task_id=? AND resource=?",
+                        (task_id, old_resource),
+                    )
+            _append_event(conn, task_id, "workspace_resource_changed", {
+                "old_resource": old_resource, "new_resource": new_resource,
+                "run_id": run_id,
+            }, run_id=run_id)
         conn.execute(
             "UPDATE tasks SET workspace_path = ? WHERE id = ?",
             (str(path), task_id),
@@ -6075,6 +6738,7 @@ class DispatchResult:
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
+    resource_waiters: list[dict] = field(default_factory=list)
     """Tasks deferred this tick because their assignee is already at
     ``kanban.max_in_progress_per_profile`` (#21582). Each entry is
     ``(task_id, assignee, current_running_count)``. NOT an
@@ -6397,6 +7061,7 @@ def _defer_reclaim_for_live_worker(
                 "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
                 (grace, run_id),
             )
+            conn.execute("UPDATE resource_leases SET expires_at=? WHERE run_id=?", (grace, run_id))
         payload = {
             "reason": reason,
             "claim_lock": claim_lock,
@@ -7134,7 +7799,7 @@ def _record_task_failure(
                 conn.execute(
                     "UPDATE tasks SET status = 'blocked', "
                     "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status IN ('ready', 'running')",
+                    "WHERE id = ? AND status IN ('ready', 'review', 'running')",
                     (failures, error[:500], task_id),
                 )
             run_id = None
@@ -7216,6 +7881,52 @@ def _record_spawn_failure(
         release_claim=True,
         end_run=True,
     )
+
+
+def _record_preclaim_workspace_failure(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    source_status: str,
+    failure_limit: int = None,
+) -> bool:
+    """Count a fail-closed workspace rejection without creating a run.
+
+    Workspace/resource integrity is checked before claiming so an unsafe
+    mutable workspace can never acquire a run or lease.  Dispatcher attempts
+    still use the same failure budget as post-claim workspace resolution and
+    spawn failures.  Keep the persisted error/event payload controlled: the
+    underlying malformed value may contain operator paths or other secrets.
+    """
+    error = "workspace: invalid workspace resource"
+    tripped = _record_task_failure(
+        conn,
+        task_id,
+        error,
+        outcome="spawn_failed",
+        failure_limit=failure_limit,
+        release_claim=False,
+        end_run=False,
+        event_payload_extra={
+            "reason": "invalid_workspace_resource",
+            "source_status": source_status,
+        },
+    )
+    row = conn.execute(
+        "SELECT consecutive_failures FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    with write_txn(conn):
+        _append_event(
+            conn,
+            task_id,
+            "claim_rejected",
+            {
+                "reason": "invalid_workspace_resource",
+                "source_status": source_status,
+                "failures": int(row["consecutive_failures"] or 0) if row else 0,
+            },
+        )
+    return tripped
 
 
 def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
@@ -7566,6 +8277,8 @@ def _dispatch_once_locked(
     reap_worker_zombies()
 
     result = DispatchResult()
+    if not dry_run:
+        recover_stale_resource_leases(conn)
     result.reclaimed = release_stale_claims(conn)
     result.stale = detect_stale_running(
         conn, stale_timeout_seconds=stale_timeout_seconds,
@@ -7765,6 +8478,23 @@ def _dispatch_once_locked(
                         {"reason": guard_reason},
                     )
             continue
+        if _workspace_claim_error(conn, row["id"]):
+            auto = _record_preclaim_workspace_failure(
+                conn,
+                row["id"],
+                source_status="ready",
+                failure_limit=failure_limit,
+            )
+            if auto:
+                result.auto_blocked.append(row["id"])
+            continue
+        conflicts = resource_conflicts(conn, row["id"])
+        if conflicts:
+            result.resource_waiters.append({"task_id": row["id"], "conflicts": conflicts})
+            if not dry_run:
+                with write_txn(conn):
+                    _record_resource_wait_changed(conn, row["id"], conflicts)
+            continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
             # Increment per-profile counter even in dry_run so the cap
@@ -7793,10 +8523,21 @@ def _dispatch_once_locked(
             if auto:
                 result.auto_blocked.append(claimed.id)
             continue
-        # Persist the resolved workspace path so the worker can cd there.
-        set_workspace_path(conn, claimed.id, str(workspace))
-        if claimed.workspace_kind == "worktree":
-            set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+        # Persisting a mutable path also atomically moves its inferred claim
+        # and active lease. A newly discovered conflict therefore fails this
+        # attempt without exposing an unleased checkout.
+        try:
+            set_workspace_path(conn, claimed.id, str(workspace))
+            if claimed.workspace_kind == "worktree":
+                set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+        except Exception as exc:
+            auto = _record_spawn_failure(
+                conn, claimed.id, f"workspace persistence: {exc}",
+                failure_limit=failure_limit,
+            )
+            if auto:
+                result.auto_blocked.append(claimed.id)
+            continue
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
@@ -7865,6 +8606,23 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if _workspace_claim_error(conn, row["id"]):
+            auto = _record_preclaim_workspace_failure(
+                conn,
+                row["id"],
+                source_status="review",
+                failure_limit=failure_limit,
+            )
+            if auto:
+                result.auto_blocked.append(row["id"])
+            continue
+        conflicts = resource_conflicts(conn, row["id"])
+        if conflicts:
+            result.resource_waiters.append({"task_id": row["id"], "conflicts": conflicts})
+            if not dry_run:
+                with write_txn(conn):
+                    _record_resource_wait_changed(conn, row["id"], conflicts, source_status="review")
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             continue
@@ -7885,10 +8643,18 @@ def _dispatch_once_locked(
             if auto:
                 result.auto_blocked.append(claimed.id)
             continue
-        # Persist the resolved workspace path so the worker can cd there.
-        set_workspace_path(conn, claimed.id, str(workspace))
-        if claimed.workspace_kind == "worktree":
-            set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+        try:
+            set_workspace_path(conn, claimed.id, str(workspace))
+            if claimed.workspace_kind == "worktree":
+                set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+        except Exception as exc:
+            auto = _record_spawn_failure(
+                conn, claimed.id, f"workspace persistence: {exc}",
+                failure_limit=failure_limit,
+            )
+            if auto:
+                result.auto_blocked.append(claimed.id)
+            continue
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         # Force-load the sdlc-review skill for review agents — it carries
         # the review logic (AC verification, merge, etc.). The mandatory

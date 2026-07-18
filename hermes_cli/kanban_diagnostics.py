@@ -1053,6 +1053,52 @@ _RULES: list[RuleFn] = [
 ]
 
 
+def compute_resource_diagnostics(conn, *, now: Optional[int] = None) -> dict[str, list[Diagnostic]]:
+    """Return board-level lease integrity findings grouped by task id.
+
+    This is separate from the pure per-task rule registry because lease
+    conflicts necessarily join multiple tasks/runs. CLI and dashboard board
+    surfaces call it alongside ``compute_task_diagnostics``.
+    """
+    from hermes_cli import kanban_db as kb
+    grouped: dict[str, list[Diagnostic]] = {}
+    now_ts = int(time.time()) if now is None else int(now)
+    labels = {
+        "stale_resource_lease": "Resource lease is stale",
+        "terminal_task_resource_lease": "Terminal task retained a resource lease",
+        "running_task_missing_resource_leases": "Running task is missing required resource leases",
+        "malformed_resource": "Malformed resource claim",
+        "malformed_workspace_resource": "Mutable workspace is missing a safe resource claim",
+        "concurrent_resource_conflict": "Conflicting resource leases overlapped",
+    }
+    for finding in kb.resource_integrity_diagnostics(conn, now=now_ts):
+        kind = finding["kind"]
+        task_ids = [finding.get("task_id")]
+        if kind == "concurrent_resource_conflict":
+            task_ids = [
+                finding.get("left", {}).get("task_id"),
+                finding.get("right", {}).get("task_id"),
+            ]
+        owners = list(dict.fromkeys(str(tid) for tid in task_ids if tid))
+        if not owners:
+            owners = ["resource-board"]
+        diagnostic = Diagnostic(
+            kind=kind,
+            severity="critical" if kind == "concurrent_resource_conflict" else "error",
+            title=labels.get(kind, kind.replace("_", " ").title()),
+            detail=json.dumps(finding, ensure_ascii=False, sort_keys=True),
+            actions=[DiagnosticAction(
+                kind="cli_hint", label="Inspect resource state",
+                payload={"command": "hermes kanban resources --json"}, suggested=True,
+            )],
+            first_seen_at=now_ts, last_seen_at=now_ts, data=finding,
+            run_id=finding.get("run_id"),
+        )
+        for tid in owners:
+            grouped.setdefault(tid, []).append(diagnostic)
+    return grouped
+
+
 # Known kinds (for the UI's filter / legend / i18n keys). Update when
 # rules are added.
 DIAGNOSTIC_KINDS = (
@@ -1066,6 +1112,12 @@ DIAGNOSTIC_KINDS = (
     "stuck_in_blocked",
     "block_unblock_cycling",
     "stranded_in_ready",
+    "stale_resource_lease",
+    "terminal_task_resource_lease",
+    "running_task_missing_resource_leases",
+    "malformed_resource",
+    "malformed_workspace_resource",
+    "concurrent_resource_conflict",
 )
 
 

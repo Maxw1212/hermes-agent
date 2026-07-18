@@ -57,7 +57,16 @@ def _fmt_task_line(t: kb.Task) -> str:
     return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
 
 
-def _task_to_dict(t: kb.Task) -> dict[str, Any]:
+def _task_to_dict(t: kb.Task, conn: Any = None) -> dict[str, Any]:
+    """Serialize a task, hydrating relational resource state when possible.
+
+    ``conn`` is optional for backwards compatibility with callers that already
+    hold a fully hydrated ``Task``.  DB-backed CLI responses should pass it so
+    they do not mistake the dataclass defaults for persisted resource state.
+    """
+    if conn is not None:
+        t.resources = kb.list_task_resources(conn, t.id)
+        t.resource_wait_reason = kb.resource_wait_reason(conn, t.id)
     return {
         "id": t.id,
         "title": t.title,
@@ -80,6 +89,8 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "session_id": t.session_id,
         "workflow_template_id": t.workflow_template_id,
         "current_step_key": t.current_step_key,
+        "resources": list(t.resources),
+        "resource_wait_reason": t.resource_wait_reason,
     }
 
 
@@ -319,6 +330,10 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                           help="Link to a project (id or slug). Anchors the task's "
                                "worktree under the project's primary repo with a "
                                "deterministic branch. See `hermes project list`.")
+    p_create.add_argument("--resource", action="append", default=[],
+                          help="Exclusive/write resource claim (repeatable), e.g. repo:/srv/app")
+    p_create.add_argument("--shared-resource", action="append", default=[],
+                          help="Shared/read resource claim (repeatable)")
     p_create.add_argument("--tenant", default=None, help="Tenant namespace")
     p_create.add_argument("--priority", type=int, default=0, help="Priority tiebreaker")
     p_create.add_argument("--triage", action="store_true",
@@ -495,6 +510,8 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         "--json", action="store_true",
         help="Emit JSON (structured) instead of the default human table",
     )
+    p_resources = sub.add_parser("resources", help="Inspect active resource leases and waiting tasks")
+    p_resources.add_argument("--json", action="store_true")
 
     # --- link / unlink ---
     p_link = sub.add_parser("link", help="Add a parent->child dependency")
@@ -965,6 +982,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "reassign": _cmd_reassign,
             "diagnostics": _cmd_diagnostics,
             "diag":     _cmd_diagnostics,
+            "resources": _cmd_resources,
             "link":     _cmd_link,
             "unlink":   _cmd_unlink,
             "claim":    _cmd_claim,
@@ -1357,6 +1375,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             workspace_path=ws_path,
             branch_name=branch_name,
             project_id=getattr(args, "project", None),
+            resources=(
+                [{"resource": r, "mode": "exclusive"} for r in getattr(args, "resource", [])]
+                + [{"resource": r, "mode": "shared"} for r in getattr(args, "shared_resource", [])]
+            ),
             tenant=args.tenant,
             priority=args.priority,
             parents=tuple(args.parent or ()),
@@ -1370,8 +1392,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
             initial_status=getattr(args, "initial_status", "running"),
         )
         task = kb.get_task(conn, task_id)
+        payload = _task_to_dict(task, conn) if getattr(args, "json", False) else None
     if getattr(args, "json", False):
-        print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
 
@@ -1439,8 +1462,12 @@ def _cmd_list(args: argparse.Namespace) -> int:
             workflow_template_id=args.workflow_template_id,
             current_step_key=args.current_step_key,
         )
+        payload = (
+            [_task_to_dict(t, conn) for t in tasks]
+            if getattr(args, "json", False) else None
+        )
     if getattr(args, "json", False):
-        print(json.dumps([_task_to_dict(t) for t in tasks], indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
     # Passive discoverability: when the user has multiple boards, surface
     # which one they're looking at in the list header. Single-board users
@@ -1487,10 +1514,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
         # ``result=``. Surfacing the latest summary here keeps ``show`` from
         # looking like a no-op when the worker actually did real work.
         latest_summary = kb.latest_summary(conn, args.task_id)
+        task_payload = _task_to_dict(task, conn)
 
     if getattr(args, "json", False):
         payload = {
-            "task": _task_to_dict(task),
+            "task": task_payload,
             "latest_summary": latest_summary,
             "parents": parents,
             "children": children,
@@ -1540,6 +1568,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  skills:    {', '.join(task.skills)}")
     if task.model_override:
         print(f"  model:     {task.model_override}")
+    if task.resources:
+        print("  resources: " + ", ".join(f"{r['mode']}:{r['resource']}" for r in task.resources))
+    if task.resource_wait_reason:
+        print(f"  waiting:   {task.resource_wait_reason}")
     # Effective retry threshold. Show the per-task override if set,
     # otherwise the dispatcher's resolved value from config (or the
     # default if config doesn't set it either). Helps operators see
@@ -1686,6 +1718,33 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_resources(args: argparse.Namespace) -> int:
+    with kb.connect_closing() as conn:
+        payload = {
+            "leases": kb.list_active_resource_leases(conn),
+            "waiters": kb.list_resource_waiters(conn),
+            "diagnostics": kb.resource_integrity_diagnostics(conn),
+        }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print("Active resource leases:")
+    for lease in payload["leases"]:
+        print(f"  {lease['mode']:9s} {lease['resource']}  {lease['task_id']} run={lease['run_id']}")
+    if not payload["leases"]:
+        print("  (none)")
+    print("Resource waiters:")
+    for waiter in payload["waiters"]:
+        print(f"  {waiter['task_id']}: {waiter['wait_reason']}")
+    if not payload["waiters"]:
+        print("  (none)")
+    if payload["diagnostics"]:
+        print("Resource diagnostics:")
+        for diag in payload["diagnostics"]:
+            print(f"  {diag['kind']}: {diag.get('task_id', diag.get('resource', ''))}")
+    return 0
+
+
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board. Wraps the same rule engine
     the dashboard uses, so CLI output matches what the UI shows.
@@ -1743,6 +1802,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                     )
                     if dl:
                         diags_by_task[tid] = dl
+
+        resource_diags = kd.compute_resource_diagnostics(conn)
+        for tid, findings in resource_diags.items():
+            if getattr(args, "task", None) and tid != args.task:
+                continue
+            diags_by_task.setdefault(tid, []).extend(findings)
 
         # Severity filter.
         sev = getattr(args, "severity", None)
@@ -1849,8 +1914,34 @@ def _cmd_claim(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        workspace = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, task.id, str(workspace))
+        run_id = task.current_run_id
+        claim_lock = task.claim_lock
+        try:
+            workspace = kb.resolve_workspace(task)
+            kb.set_workspace_path(conn, task.id, str(workspace))
+        except Exception as exc:
+            reason = (
+                "manual_claim_workspace_resource_conflict"
+                if isinstance(exc, kb.WorkspaceResourceConflict)
+                else "manual_claim_workspace_resolution_failed"
+            )
+            cleaned = bool(run_id is not None and claim_lock) and kb.abort_claim_setup(
+                conn,
+                task.id,
+                run_id=int(run_id),
+                claim_lock=str(claim_lock),
+                source_status="ready",
+                reason=reason,
+            )
+            message = (
+                "workspace resource conflict"
+                if isinstance(exc, kb.WorkspaceResourceConflict)
+                else "workspace resolution failed"
+            )
+            if not cleaned:
+                message += "; claim changed before cleanup and was left untouched"
+            print(f"cannot claim {task.id}: {message}", file=sys.stderr)
+            return 1
     print(f"Claimed {task.id}")
     print(f"Workspace: {workspace}")
     return 0
@@ -2861,6 +2952,7 @@ Common subcommands:
   `context <id>`        Full worker-context dump
   `runs <id>`           Attempt history
   `log <id>`            Worker log
+  `resources`           Active resource leases, waiters, and integrity findings
 
 Run `/kanban <subcommand> -h` for arguments. \
 Read-only commands are safe while an agent is running.\

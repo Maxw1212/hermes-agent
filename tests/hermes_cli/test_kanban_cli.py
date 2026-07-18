@@ -159,12 +159,104 @@ def test_run_slash_block_unblock_cycle(kanban_home):
     assert "Unblocked" in kc.run_slash(f"unblock {tid}")
 
 
+def test_manual_claim_workspace_conflict_cleans_up_and_returns_nonzero(
+    kanban_home, tmp_path, monkeypatch, capsys,
+):
+    held_path = tmp_path / "held"
+    moving_path = tmp_path / "moving"
+    held_path.mkdir(); moving_path.mkdir()
+    with kb.connect_closing() as conn:
+        holder = kb.create_task(
+            conn, title="holder", assignee="alice",
+            workspace_kind="worktree", workspace_path=str(held_path),
+        )
+        moving = kb.create_task(
+            conn, title="moving", assignee="bob",
+            workspace_kind="worktree", workspace_path=str(moving_path),
+        )
+        held_run = kb.claim_task(conn, holder)
+        assert held_run
+
+    monkeypatch.setattr(kb, "resolve_workspace", lambda _task: held_path)
+    rc = kc._cmd_claim(argparse.Namespace(task_id=moving, ttl=None))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "workspace resource conflict" in captured.err
+    assert str(held_path) not in captured.err
+
+    with kb.connect_closing() as conn:
+        task = kb.get_task(conn, moving)
+        assert task.status == "ready"
+        assert task.current_run_id is None
+        assert task.claim_lock is None
+        assert not any(r["task_id"] == moving for r in kb.list_active_resource_leases(conn))
+        holder_leases = [
+            r for r in kb.list_active_resource_leases(conn)
+            if r["task_id"] == holder
+        ]
+        assert len(holder_leases) == 1
+        assert holder_leases[0]["run_id"] == held_run.current_run_id
+
+
 def test_run_slash_json_output(kanban_home):
     out = kc.run_slash("create 'jsontask' --assignee alice --json")
     payload = json.loads(out)
     assert payload["title"] == "jsontask"
     assert payload["assignee"] == "alice"
     assert payload["status"] == "ready"
+
+
+def test_diagnostics_task_filter_surfaces_resource_conflict_for_either_task(
+    kanban_home, monkeypatch,
+):
+    with kb.connect_closing() as conn:
+        left = kb.create_task(conn, title="left", assignee="alice")
+        right = kb.create_task(conn, title="right", assignee="bob")
+    finding = {
+        "kind": "concurrent_resource_conflict",
+        "resource": "site:cli-conflict.test",
+        "left": {"task_id": left},
+        "right": {"task_id": right},
+    }
+    monkeypatch.setattr(
+        kb, "resource_integrity_diagnostics",
+        lambda *_args, **_kwargs: [finding],
+    )
+
+    for task_id in (left, right):
+        payload = json.loads(kc.run_slash(f"diagnostics --task {task_id} --json"))
+        assert len(payload) == 1
+        assert payload[0]["task_id"] == task_id
+        assert [d["kind"] for d in payload[0]["diagnostics"]] == [
+            "concurrent_resource_conflict"
+        ]
+
+
+def test_create_json_hydrates_resources_and_wait_reason(
+    kanban_home, all_assignees_spawnable,
+):
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect() as conn:
+        holder = kb.create_task(
+            conn, title="holder", assignee="alice",
+            resources=[{"resource": "site:cli-json.test", "mode": "exclusive"}],
+        )
+        claimed = kb.claim_task(conn, holder)
+        assert claimed
+
+    payload = json.loads(kc.run_slash(
+        "create waiter --assignee bob --resource site:cli-json.test --json"
+    ))
+    assert payload["resources"] == [{
+        "resource": "site:cli-json.test",
+        "mode": "exclusive",
+        "source": "explicit",
+    }]
+    assert payload["resource_wait_reason"] == (
+        f"waiting for site:cli-json.test held by {holder} "
+        f"(run {claimed.current_run_id})"
+    )
 
 
 def test_run_slash_dispatch_dry_run_counts(kanban_home):
@@ -233,6 +325,35 @@ def test_kanban_list_json_includes_session_id(kanban_home):
         row.get("title") == "acp task"
         and row.get("session_id") == "acp-x"
         for row in payload
+    )
+
+
+def test_list_json_hydrates_resources_and_wait_reason(
+    kanban_home, all_assignees_spawnable,
+):
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect() as conn:
+        holder = kb.create_task(
+            conn, title="holder", assignee="alice",
+            resources=[{"resource": "site:list-json.test", "mode": "exclusive"}],
+        )
+        claimed = kb.claim_task(conn, holder)
+        assert claimed
+        waiter = kb.create_task(
+            conn, title="waiter", assignee="bob",
+            resources=[{"resource": "site:list-json.test", "mode": "shared"}],
+        )
+
+    payload = json.loads(kc.run_slash("list --json"))
+    row = next(item for item in payload if item["id"] == waiter)
+    assert row["resources"] == [{
+        "resource": "site:list-json.test",
+        "mode": "shared",
+        "source": "explicit",
+    }]
+    assert row["resource_wait_reason"] == (
+        f"waiting for site:list-json.test held by {holder} (run {claimed.current_run_id})"
     )
 
 

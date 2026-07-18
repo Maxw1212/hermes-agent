@@ -1653,6 +1653,51 @@ def test_dispatch_dry_run_does_not_claim(kanban_home, all_assignees_spawnable):
         assert kb.get_task(conn, t2).status == "ready"
 
 
+def test_dispatch_dry_run_classifies_resource_conflict_without_writes(
+    kanban_home, all_assignees_spawnable,
+):
+    with kb.connect() as conn:
+        resource = [{"resource": "site:dry-run.test", "mode": "exclusive"}]
+        holder = kb.create_task(conn, title="holder", assignee="alice", resources=resource)
+        waiter = kb.create_task(conn, title="waiter", assignee="bob", resources=resource)
+        assert kb.claim_task(conn, holder)
+        events_before = len(kb.list_events(conn, waiter))
+
+        res = kb.dispatch_once(conn, dry_run=True)
+
+        assert waiter not in {item[0] for item in res.spawned}
+        assert [item["task_id"] for item in res.resource_waiters] == [waiter]
+        assert len(kb.list_events(conn, waiter)) == events_before
+        assert kb.get_task(conn, waiter).status == "ready"
+
+
+def test_dispatch_dry_run_does_not_recover_orphan_resource_lease(
+    kanban_home, all_assignees_spawnable,
+):
+    with kb.connect() as conn:
+        conn.execute(
+            "INSERT INTO resource_leases(resource, mode, task_id, run_id, acquired_at, expires_at) "
+            "VALUES ('site:orphan.test', 'exclusive', 'missing-task', 999, 1, 2)"
+        )
+        leases_before = [tuple(row) for row in conn.execute(
+            "SELECT resource, mode, task_id, run_id, acquired_at, expires_at FROM resource_leases"
+        )]
+        events_before = [tuple(row) for row in conn.execute(
+            "SELECT task_id, run_id, kind, payload, created_at FROM task_events ORDER BY id"
+        )]
+
+        kb.dispatch_once(conn, dry_run=True)
+
+        leases_after = [tuple(row) for row in conn.execute(
+            "SELECT resource, mode, task_id, run_id, acquired_at, expires_at FROM resource_leases"
+        )]
+        events_after = [tuple(row) for row in conn.execute(
+            "SELECT task_id, run_id, kind, payload, created_at FROM task_events ORDER BY id"
+        )]
+        assert leases_after == leases_before
+        assert events_after == events_before
+
+
 def test_dispatch_skips_unassigned(kanban_home):
     with kb.connect() as conn:
         t = kb.create_task(conn, title="floater")
@@ -3906,6 +3951,25 @@ def test_dispatch_review_dry_run(kanban_home, all_assignees_spawnable):
     # Dry run must NOT mutate status.
     with kb.connect() as conn:
         assert kb.get_task(conn, t).status == "review"
+
+
+def test_dispatch_review_dry_run_classifies_resource_conflict_without_writes(
+    kanban_home, all_assignees_spawnable,
+):
+    with kb.connect() as conn:
+        resource = [{"resource": "site:review-dry-run.test", "mode": "exclusive"}]
+        holder = kb.create_task(conn, title="holder", assignee="alice", resources=resource)
+        waiter = kb.create_task(conn, title="review waiter", assignee="bob", resources=resource)
+        assert kb.claim_task(conn, holder)
+        _set_task_status(conn, waiter, "review")
+        events_before = len(kb.list_events(conn, waiter))
+
+        res = kb.dispatch_once(conn, dry_run=True)
+
+        assert waiter not in {item[0] for item in res.spawned}
+        assert [item["task_id"] for item in res.resource_waiters] == [waiter]
+        assert len(kb.list_events(conn, waiter)) == events_before
+        assert kb.get_task(conn, waiter).status == "review"
 
 
 def test_dispatch_review_spawns_with_correct_skills(

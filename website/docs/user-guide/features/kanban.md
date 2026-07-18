@@ -236,6 +236,32 @@ the old standalone daemon alive for one release cycle, but running both
 a gateway-embedded dispatcher AND a standalone daemon against the same
 `kanban.db` causes claim races and is not supported.
 
+### Resource claim scope
+
+Resource leases are transactional within one Kanban board database. Tasks that
+can mutate the same repository, deployment, site, or account must live on the
+same board to be serialized. Separate boards are intentionally isolated WAL
+coordination domains and do not currently share a global lease authority;
+using the same resource name on two boards does not create a cross-board lock.
+Inspect a board with `hermes kanban resources --json`.
+
+Create explicit exclusive/write and shared/read claims with repeatable flags:
+
+```bash
+hermes kanban create "deploy application" --assignee ops \
+  --resource deploy:hermes-chat:production \
+  --resource site:example.com
+
+hermes kanban create "audit application" --assignee reviewer \
+  --shared-resource repo:/srv/hermes-chat
+```
+
+Strings passed through the Kanban tool API default to exclusive mode; structured
+claims use `{"resource": "repo:/srv/hermes-chat", "mode": "shared"}`.
+Mutable `dir:<path>`, explicit `worktree:<path>`, and project-backed worktree
+tasks automatically infer an exclusive normalized repository/worktree claim.
+Scratch tasks do not infer a claim.
+
 ### Idempotent create (for automation / webhooks)
 
 ```bash
@@ -653,6 +679,7 @@ hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body 
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
 hermes kanban schedule <id> --at <ISO8601>             # set/clear a task's scheduled_at start time
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
+hermes kanban resources [--json]                       # active leases, waiters, integrity
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
 hermes kanban claim <id> [--ttl SECONDS]
@@ -709,6 +736,14 @@ kanban:
 ```
 
 ### Scheduled task starts (`scheduled_at`)
+
+:::warning Resource-locking upgrade
+When activating a Hermes version that introduces workspace resource locking,
+stop the gateway before the upgrade/init migration and start it again only
+after migration completes. The migration backfills claims for existing mutable
+`dir` and `worktree` tasks; this stop/start boundary ensures no pre-upgrade run
+remains active without its backfilled lease.
+:::
 
 Set `scheduled_at` on a task to delay dispatch until a specific time. The dispatcher skips ready tasks whose `scheduled_at` is in the future and picks them up on the first tick after that timestamp.
 

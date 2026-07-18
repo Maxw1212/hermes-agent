@@ -2080,6 +2080,35 @@ def test_diagnostics_endpoint_empty_for_clean_board(client):
     assert data["diagnostics"] == []
 
 
+def test_task_diagnostics_filter_surfaces_resource_conflict_for_either_task(
+    client, monkeypatch,
+):
+    conn = kb.connect()
+    try:
+        left = kb.create_task(conn, title="left", assignee="alice")
+        right = kb.create_task(conn, title="right", assignee="bob")
+    finally:
+        conn.close()
+    finding = {
+        "kind": "concurrent_resource_conflict",
+        "resource": "site:dashboard-conflict.test",
+        "left": {"task_id": left},
+        "right": {"task_id": right},
+    }
+    plugin_module = sys.modules["hermes_dashboard_plugin_kanban_test"]
+    # compute_resource_diagnostics imports kanban_db at call time; patch the
+    # exact module object the import machinery currently returns after any
+    # full-suite reloads, rather than this test file's collection-time alias.
+    runtime_kb = sys.modules[plugin_module.kd.__package__ + ".kanban_db"]
+    monkeypatch.setattr(runtime_kb, "resource_integrity_diagnostics", lambda *_args, **_kwargs: [finding])
+
+    for task_id in (left, right):
+        response = client.get(f"/api/plugins/kanban/tasks/{task_id}")
+        assert response.status_code == 200
+        diagnostics = response.json()["task"]["diagnostics"]
+        assert [d["kind"] for d in diagnostics] == ["concurrent_resource_conflict"]
+
+
 def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     conn = kb.connect()
     try:

@@ -278,7 +278,11 @@ def _compute_task_diagnostics(
         ).fetchall()
 
     if not rows:
-        return {}
+        return {
+            tid: [d.to_dict() for d in ds]
+            for tid, ds in kd.compute_resource_diagnostics(conn).items()
+            if task_ids is None or tid in task_ids
+        }
 
     # Index events + runs by task id. For very large boards this will
     # slurp a lot — acceptable on the dashboard's typical working set
@@ -310,6 +314,9 @@ def _compute_task_diagnostics(
         )
         if diags:
             out[tid] = [d.to_dict() for d in diags]
+    for tid, diags in kd.compute_resource_diagnostics(conn).items():
+        if task_ids is None or tid in task_ids:
+            out.setdefault(tid, []).extend(d.to_dict() for d in diags)
     return out
 
 

@@ -362,6 +362,7 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
     """Compact task shape for board-listing tools."""
     parents = kb.parent_ids(conn, task.id)
     children = kb.child_ids(conn, task.id)
+    resources = kb.list_task_resources(conn, task.id)
     return {
         "id": task.id,
         "title": task.title,
@@ -382,6 +383,8 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
         "children": children,
         "parent_count": len(parents),
         "child_count": len(children),
+        "resources": resources,
+        "resource_wait_reason": kb.resource_wait_reason(conn, task.id),
     }
 
 
@@ -423,6 +426,8 @@ def _handle_show(args: dict, **kw) -> str:
                     "result": t.result,
                     "current_run_id": t.current_run_id,
                     "model_override": t.model_override,
+                    "resources": kb.list_task_resources(conn, t.id),
+                    "resource_wait_reason": kb.resource_wait_reason(conn, t.id),
                 }
 
             def _run_dict(r):
@@ -1128,6 +1133,11 @@ def _handle_create(args: dict, **kw) -> str:
     max_runtime_seconds = args.get("max_runtime_seconds")
     initial_status = args.get("initial_status") or "running"
     skills = args.get("skills")
+    resources = args.get("resources") or []
+    if isinstance(resources, (str, dict)):
+        resources = [resources]
+    if not isinstance(resources, (list, tuple)):
+        return tool_error("resources must be a list of strings or {resource, mode} objects")
     if isinstance(skills, str):
         # Accept a single skill name as a string for convenience.
         skills = [skills]
@@ -1187,6 +1197,7 @@ def _handle_create(args: dict, **kw) -> str:
                 initial_status=str(initial_status),
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
+                resources=resources,
             )
             new_task = kb.get_task(conn, new_tid)
             subscribed = _maybe_auto_subscribe(conn, new_tid)
@@ -1822,6 +1833,19 @@ KANBAN_CREATE_SCHEMA = {
                     "primary repo with a deterministic branch (project slug + "
                     "task id), instead of a random branch."
                 ),
+            },
+            "resources": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "object", "properties": {
+                            "resource": {"type": "string"},
+                            "mode": {"type": "string", "enum": ["exclusive", "shared", "write", "read"]}
+                        }, "required": ["resource"]}
+                    ]
+                },
+                "description": "Resource claims. Strings are exclusive; objects may request shared/read or exclusive/write.",
             },
             "triage": {
                 "type": "boolean",

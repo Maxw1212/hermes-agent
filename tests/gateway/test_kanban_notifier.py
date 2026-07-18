@@ -212,15 +212,22 @@ class FailOnceAdapter(RecordingAdapter):
 
 
 def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monkeypatch):
-    """Disposable acceptance for the incident's exact Telegram topic."""
+    """Disposable parent→child acceptance for the incident's exact topic.
+
+    The child models an agent-created continuation.  This one path proves the
+    inherited destination, retryable adapter failure, single successful send,
+    post-success acknowledgement, and absence of the old synthetic-wake
+    duplicate. The external fallback is verified independently because it is a
+    host-owned watchdog outside this repository.
+    """
     db_path = tmp_path / "exact-topic.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
     conn = kb.connect()
     try:
-        tid = kb.create_task(
+        parent = kb.create_task(
             conn,
-            title="exact-origin acceptance",
+            title="exact-origin parent",
             assignee="worker",
             delivery_required=True,
             delivery_origin={
@@ -230,6 +237,22 @@ def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monke
                 "notifier_profile": None,
             },
         )
+        tid = kb.create_task(
+            conn,
+            title="agent-created continuation",
+            assignee="worker",
+            parents=[parent],
+        )
+        child = kb.get_task(conn, tid)
+        assert child is not None
+        assert child.delivery_required is True
+        assert child.delivery_platform == "telegram"
+        assert child.delivery_chat_id == "1899553625"
+        assert child.delivery_thread_id == "839"
+        # Complete the dependency without emitting a terminal-control decision
+        # for it; this acceptance is scoped to the inherited child delivery.
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+        kb.recompute_ready(conn)
         kb.complete_task(conn, tid, summary="verified synthesis")
         result = kb.terminal_control_tick(conn)
         assert result.completed == [tid]
@@ -249,6 +272,8 @@ def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monke
     assert len(successful) == 1
     assert successful[0]["chat_id"] == "1899553625"
     assert successful[0]["metadata"] == {"thread_id": "839"}
+    assert successful[0]["text"].startswith("✅ COMPLETE")
+    assert adapter.handled == []
 
     conn = kb.connect()
     try:

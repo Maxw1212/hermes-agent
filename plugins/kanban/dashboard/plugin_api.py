@@ -228,6 +228,7 @@ def _run_dict(r: kanban_db.Run) -> dict[str, Any]:
         "started_at": r.started_at,
         "ended_at": r.ended_at,
         "outcome": r.outcome,
+        "failure_class": r.failure_class,
         "summary": r.summary,
         "metadata": r.metadata,
         "error": r.error,
@@ -1266,6 +1267,14 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
 # spawn failures, stuck-blocked). See hermes_cli.kanban_diagnostics for
 # the rule engine.
 # ---------------------------------------------------------------------------
+
+@router.get("/dispatcher/config")
+def dispatcher_config_status():
+    """Return sanitized loaded-vs-written dispatcher policy and drift."""
+    from hermes_cli.kanban_dispatcher_config import dispatcher_config_status as _status
+
+    return _status()
+
 
 @router.get("/diagnostics")
 def list_diagnostics(

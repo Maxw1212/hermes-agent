@@ -265,6 +265,17 @@ def test_repeated_crashes_breaks_on_recent_success():
     assert kd.compute_task_diagnostics(task, [], runs) == []
 
 
+def test_repeated_crashes_breaks_on_later_blocked_attempts():
+    task = _task(status="triage", assignee="fixed")
+    runs = [
+        _run(outcome="crashed", run_id=1),
+        _run(outcome="crashed", run_id=2),
+        _run(outcome="blocked", run_id=3),
+        _run(outcome="blocked", run_id=4),
+    ]
+    assert kd.compute_task_diagnostics(task, [], runs) == []
+
+
 def test_repeated_crashes_escalates_on_many_crashes():
     task = _task(status="ready", assignee="x")
     runs = [_run(outcome="crashed", run_id=i) for i in range(1, 6)]  # 5 in a row
@@ -773,3 +784,18 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+def test_resource_diagnostics_exclude_archived_tasks(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="legacy malformed workspace", assignee="worker")
+        conn.execute(
+            "UPDATE tasks SET status='archived', workspace_kind='worktree', "
+            "workspace_path=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+        assert tid not in kd.compute_resource_diagnostics(conn)
+    finally:
+        conn.close()

@@ -1059,6 +1059,7 @@ class Run:
     summary: Optional[str]
     metadata: Optional[dict]
     error: Optional[str]
+    failure_class: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Run":
@@ -1066,6 +1067,19 @@ class Run:
             meta = json.loads(row["metadata"]) if row["metadata"] else None
         except Exception:
             meta = None
+        outcome = row["outcome"]
+        error = row["error"]
+        failure_class = meta.get("failure_class") if isinstance(meta, dict) else None
+        if (
+            not failure_class
+            and outcome == "timed_out"
+            and str(error or "").lower().startswith("iteration budget exhausted")
+        ):
+            failure_class = "iteration_exhausted"
+        elif not failure_class and outcome in {
+            "iteration_exhausted", "timed_out", "spawn_failed", "crashed"
+        }:
+            failure_class = outcome
         return cls(
             id=int(row["id"]),
             task_id=row["task_id"],
@@ -1079,10 +1093,11 @@ class Run:
             last_heartbeat_at=row["last_heartbeat_at"],
             started_at=int(row["started_at"]),
             ended_at=(int(row["ended_at"]) if row["ended_at"] is not None else None),
-            outcome=row["outcome"],
+            outcome=outcome,
             summary=row["summary"],
             metadata=meta,
-            error=row["error"],
+            error=error,
+            failure_class=failure_class,
         )
 
 
@@ -1254,7 +1269,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     profile             TEXT,
     step_key            TEXT,
     status              TEXT NOT NULL,
-    -- status: running | done | blocked | crashed | timed_out | failed | released
+    -- status: running | done | blocked | crashed | timed_out |
+    --         iteration_exhausted | failed | released
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
@@ -1263,8 +1279,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
     started_at          INTEGER NOT NULL,
     ended_at            INTEGER,
     outcome             TEXT,
-    -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | (null while still running)
+    -- outcome: completed | blocked | crashed | timed_out |
+    --          iteration_exhausted | spawn_failed | gave_up | reclaimed |
+    --          (null while still running)
     summary             TEXT,
     metadata            TEXT,
     error               TEXT
@@ -2775,7 +2792,7 @@ def resource_integrity_diagnostics(conn: sqlite3.Connection, *, now: Optional[in
     out: list[dict] = []
     for row in conn.execute(
         "SELECT id, workspace_kind, workspace_path FROM tasks "
-        "WHERE workspace_kind IN ('dir', 'worktree')"
+        "WHERE status != 'archived' AND workspace_kind IN ('dir', 'worktree')"
     ):
         error = _workspace_claim_error(conn, row["id"])
         if error:
@@ -7059,7 +7076,7 @@ class TerminalControlResult:
 TERMINAL_CONTROL_MAX_RUNTIME_SECONDS = 3600
 _TERMINAL_CONTROL_KEY_PREFIX = "terminal-control:"
 _TERMINAL_CONTROL_SOURCE_KINDS = frozenset({
-    "completed", "blocked", "timed_out", "crashed", "gave_up",
+    "completed", "blocked", "timed_out", "iteration_exhausted", "crashed", "gave_up",
     "protocol_violation", "reclaimed", "stale", "failed", "cancelled",
 })
 _TERMINAL_CONTROL_NEEDS_MAX_RE = re.compile(
@@ -7742,7 +7759,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                         result.completed.append(original_id)
                     continue
                 reason = f"ambiguous acceptance: {summary}"
-            elif event.kind in {"crashed", "timed_out", "reclaimed", "stale"} and task.status == "ready":
+            elif event.kind in {"crashed", "timed_out", "iteration_exhausted", "reclaimed", "stale"} and task.status == "ready":
                 # The same bounded continuation retains its normal one-retry
                 # lifecycle. Do not create a continuation of a continuation.
                 with write_txn(conn):
@@ -9010,9 +9027,8 @@ def _record_task_failure(
       counter; if the breaker trips, the task is re-transitioned
       ``ready → blocked`` and a ``gave_up`` event is emitted.
 
-    ``event_payload_extra`` merges into the ``gave_up`` event payload
-    when the breaker trips, so callers can include outcome-specific
-    context (e.g. pid on crash, elapsed on timeout).
+    ``event_payload_extra`` merges into run metadata and the outcome event at
+    every threshold, and into the ``gave_up`` payload when the breaker trips.
 
     Resolution order for the effective threshold:
       1. per-task ``max_retries`` if set (nothing else overrides)
@@ -9086,6 +9102,7 @@ def _record_task_failure(
                         "trigger_outcome": outcome,
                         "effective_limit": effective_limit,
                         "limit_source": limit_source,
+                        **(event_payload_extra or {}),
                     },
                 )
             payload = {
@@ -9126,11 +9143,14 @@ def _record_task_failure(
                     conn, task_id,
                     outcome=outcome, status=outcome,
                     error=error[:500],
-                    metadata={"failures": failures},
+                    metadata={"failures": failures, **(event_payload_extra or {})},
                 )
+                outcome_payload = {"error": error[:500], "failures": failures}
+                if event_payload_extra:
+                    outcome_payload.update(event_payload_extra)
                 _append_event(
                     conn, task_id, outcome,
-                    {"error": error[:500], "failures": failures},
+                    outcome_payload,
                     run_id=run_id,
                 )
             # Timeout/crash path's caller already emitted its own event.

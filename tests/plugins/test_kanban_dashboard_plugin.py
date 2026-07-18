@@ -2072,6 +2072,44 @@ def test_reassign_endpoint_with_reclaim_first_succeeds_on_running(client):
 # Diagnostics endpoint (/api/plugins/kanban/diagnostics)
 # ---------------------------------------------------------------------------
 
+
+def test_dispatcher_config_endpoint_surfaces_sanitized_restart_drift(
+    client, monkeypatch,
+):
+    from hermes_cli import config as config_module
+    from hermes_cli import kanban_dispatcher_config as kdc
+
+    loaded = {
+        "failure_limit": 2,
+        "dispatch_interval_seconds": 60,
+        "worker_isolation": "auto",
+    }
+    kdc.write_loaded_snapshot(loaded, pid=321, loaded_at=100)
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {
+            "kanban": {
+                **loaded,
+                "failure_limit": 4,
+                "worker_isolation": "systemd",
+            }
+        },
+    )
+
+    response = client.get("/api/plugins/kanban/dispatcher/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["restart_required"] is True
+    assert body["drift"] == {
+        "failure_limit": {"loaded": 2, "written": 4},
+    }
+    assert body["live_reload_drift"] == {
+        "worker_isolation": {"loaded": "auto", "written": "systemd"},
+    }
+    assert "model" not in body["written"]
+
+
 def test_diagnostics_endpoint_empty_for_clean_board(client):
     r = client.get("/api/plugins/kanban/diagnostics")
     assert r.status_code == 200

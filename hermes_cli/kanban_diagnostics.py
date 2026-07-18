@@ -698,13 +698,14 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
             consecutive += 1
             if last_err is None:
                 last_err = _task_field(r, "error")
-        elif outcome in {"completed", "reclaimed"}:
-            # A success (or manual reclaim) breaks the streak.
+        elif outcome in {"completed", "reclaimed", "blocked"}:
+            # A later deliberate block supersedes a historical crash incident
+            # just like a success or manual reclaim does.
             break
         else:
-            # Other outcomes (timed_out, blocked, spawn_failed, gave_up)
-            # aren't crash signals — don't count them, but they also
-            # don't break the crash streak.
+            # Other outcomes (timed_out, iteration_exhausted, spawn_failed,
+            # gave_up) aren't crash signals and don't supersede the incident.
+            # Don't count them, but don't break the crash streak either.
             continue
     if consecutive < threshold:
         return []

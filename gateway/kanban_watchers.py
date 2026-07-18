@@ -169,7 +169,7 @@ class GatewayKanbanWatchersMixin:
         # genuine NEEDS_MAX boundary. Agent-remediable stops must not page Max.
         TERMINAL_KINDS = (
             "completed", "blocked", "protocol_violation", "gave_up", "crashed",
-            "timed_out", "reclaimed", "stale", "failed", "status", "archived",
+            "timed_out", "iteration_exhausted", "reclaimed", "stale", "failed", "status", "archived",
             "unblocked", "control_complete", "control_needs_max",
         )
         # Subscriptions are removed only when the task reaches a truly final
@@ -860,6 +860,17 @@ class GatewayKanbanWatchersMixin:
                         "kanban dispatcher: max_in_progress_per_profile=%d",
                         max_in_progress_per_profile,
                     )
+
+        # Persist only the bounded, non-secret dispatcher policy loaded by this
+        # process. Diagnostics compare it with the currently written config so
+        # boot-captured drift is visible instead of silently taking effect only
+        # after a restart. Per-spawn worker_isolation is labelled live-reload.
+        try:
+            from hermes_cli.kanban_dispatcher_config import write_loaded_snapshot
+
+            write_loaded_snapshot(kanban_cfg)
+        except Exception as exc:
+            logger.warning("kanban dispatcher: could not write config snapshot: %s", exc)
 
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify

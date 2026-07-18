@@ -2375,6 +2375,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "control_remediations_created": res.control_remediations_created,
             "control_remediations_reused": res.control_remediations_reused,
             "control_needs_max": res.control_needs_max,
+            "generation_blocked": res.generation_blocked,
             "promoted": res.promoted,
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws}
@@ -2407,6 +2408,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Verified:     {len(res.control_completed)}")
     print(f"Remediations: {len(res.control_remediations_created) + len(res.control_remediations_reused)}")
     print(f"Needs Max:    {len(res.control_needs_max)}")
+    if res.generation_blocked:
+        print(f"Generation:   dispatch paused by {res.generation_blocked}")
     print(f"Promoted:     {res.promoted}")
     print(f"Spawned:      {len(res.spawned)}")
     for tid, who, ws in res.spawned:

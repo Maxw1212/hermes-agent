@@ -1097,10 +1097,82 @@ def _rule_runtime_integrity(task, events, runs, now_ts, config):
     return out
 
 
+def _rule_gateway_generation(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Surface generation handoff state on its requester and verifier cards."""
+    try:
+        from hermes_cli.kanban_generation import generation_diagnostics, list_transactions
+    except Exception:
+        return []
+
+    task_id = str(_task_field(task, "id") or "")
+    related: dict[str, dict] = {}
+    for tx in list_transactions():
+        requester = str((tx.get("requesting") or {}).get("task_id") or "")
+        verifier = str((tx.get("activation_dependency") or {}).get("task_id") or "")
+        if task_id in {requester, verifier}:
+            related[str(tx.get("id") or "")] = tx
+    if not related:
+        return []
+
+    labels = {
+        "pending_generation": (
+            "warning",
+            "Gateway generation activation is still in progress",
+            "Dispatch remains safely paused until the external helper or the new gateway generation records verified runtime evidence.",
+        ),
+        "failed_generation": (
+            "error",
+            "Gateway generation activation failed or rolled back",
+            "The external transaction retained its rollback/error evidence. Inspect it before retrying activation.",
+        ),
+        "non_isolated_generation_worker": (
+            "critical",
+            "A worker is not isolated from gateway replacement",
+            "Generation activation cannot continue until every active worker runs in an independent transient service.",
+        ),
+        "stale_generation_helper": (
+            "error",
+            "Gateway generation helper is stale",
+            "The helper stopped updating before terminal state; startup reconciliation will recover healthy activation evidence.",
+        ),
+        "source_runtime_drift": (
+            "error",
+            "Gateway runtime source differs from the requested generation",
+            "The active runtime marker does not match the transaction's requested source commit.",
+        ),
+    }
+    out: list[Diagnostic] = []
+    for finding in generation_diagnostics(now=now):
+        tx_id = str(finding.get("transaction_id") or "")
+        if tx_id not in related:
+            continue
+        severity, title, detail = labels.get(
+            finding.get("kind"),
+            ("error", "Gateway generation handoff needs attention", json.dumps(finding, sort_keys=True)),
+        )
+        out.append(Diagnostic(
+            kind=str(finding.get("kind") or "gateway_generation"),
+            severity=severity,
+            title=title,
+            detail=detail,
+            first_seen_at=int(related[tx_id].get("created_at") or now),
+            last_seen_at=int(related[tx_id].get("updated_at") or now),
+            data=finding,
+            actions=[DiagnosticAction(
+                kind="cli_hint",
+                label="Inspect generation transaction",
+                payload={"command": f"python -m hermes_cli.kanban_generation status {tx_id}"},
+                suggested=True,
+            )],
+        ))
+    return out
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
     _rule_runtime_integrity,
+    _rule_gateway_generation,
     _rule_hallucinated_cards,
     _rule_triage_aux_unavailable,
     _rule_prose_phantom_refs,
@@ -1191,6 +1263,11 @@ DIAGNOSTIC_KINDS = (
     "orphan_remote_process",
     "untracked_remote_process",
     "notification_delivery_failed",
+    "pending_generation",
+    "failed_generation",
+    "non_isolated_generation_worker",
+    "stale_generation_helper",
+    "source_runtime_drift",
     "hallucinated_cards",
     "triage_aux_unavailable",
     "prose_phantom_refs",

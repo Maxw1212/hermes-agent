@@ -7336,6 +7336,13 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+    generation_blocked: Optional[str] = None
+    """Active gateway-generation transaction id that suppressed this tick.
+
+    Generation replacement is a host-wide control-plane transition.  While it
+    is prepared/draining/activating/health-checking, neither the embedded
+    dispatcher nor manual ``hermes kanban dispatch`` may claim new work.  The
+    new healthy generation clears this gate and promotes its one verifier."""
     control_completed: list[str] = field(default_factory=list)
     control_remediations_created: list[tuple[str, str]] = field(default_factory=list)
     control_remediations_reused: list[tuple[str, str]] = field(default_factory=list)
@@ -10265,6 +10272,23 @@ def _dispatch_once_locked(
     ``board`` pins workspace/log/db resolution for this tick to a specific
     board. When omitted, the current-board resolution chain is used.
     """
+    # A gateway generation transaction gates every dispatch path, including
+    # the manual CLI and terminal-control remediation path below.  Checking
+    # before any lifecycle writes ensures an old generation cannot promote or
+    # spawn the post-activation verifier while replacement is in flight.
+    try:
+        from hermes_cli.kanban_generation import pending_generation
+
+        _pending_generation = pending_generation()
+    except Exception as exc:
+        # Corrupt/unreadable generation control state is a fail-closed safety
+        # condition, not permission to resume dispatch.  Surface a bounded
+        # synthetic id for telemetry without leaking filesystem details.
+        _log.error("kanban dispatch: generation gate could not be read: %s", exc)
+        return DispatchResult(generation_blocked="generation-state-error")
+    if _pending_generation is not None:
+        return DispatchResult(generation_blocked=str(_pending_generation.get("id") or "generation-active"))
+
     # Reap zombie children from previously spawned workers. See
     # reap_worker_zombies() for the full rationale.
     reap_worker_zombies()

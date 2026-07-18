@@ -171,6 +171,7 @@ class GatewayKanbanWatchersMixin:
             "completed", "blocked", "protocol_violation", "gave_up", "crashed",
             "timed_out", "iteration_exhausted", "reclaimed", "stale", "failed", "status", "archived",
             "unblocked", "control_complete", "control_needs_max",
+            "generation_in_progress", "generation_failed",
         )
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
@@ -355,7 +356,15 @@ class GatewayKanbanWatchersMixin:
                             format_kanban_blocked,
                             format_kanban_complete,
                         )
-                        if kind == "control_complete":
+                        if kind == "generation_in_progress":
+                            # The transaction emits one durable intermediate
+                            # acknowledgement. Cursor claiming deduplicates it,
+                            # and the subscription remains for the verifier's
+                            # one final COMPLETE/FAILED decision.
+                            msg = "IN PROGRESS\nGateway generation activation and verification are running."
+                        elif kind == "generation_failed":
+                            msg = "FAILED\nGateway generation activation rolled back or could not be verified."
+                        elif kind == "control_complete":
                             payload_summary = None
                             if ev.payload and ev.payload.get("summary"):
                                 payload_summary = str(ev.payload["summary"])
@@ -460,11 +469,14 @@ class GatewayKanbanWatchersMixin:
                             task and task.status in {"done", "archived"}
                             and any(ev.kind == "control_complete" for ev in d["events"])
                         )
+                        generation_terminal = any(
+                            ev.kind == "generation_failed" for ev in d["events"]
+                        )
                         # The notifier is the single user-facing delivery owner.
                         # Do not inject a second synthetic agent turn after a
                         # confirmed send: parent/orchestrator and fallback paths
                         # observe the durable acknowledgement instead.
-                        if task_terminal:
+                        if task_terminal or generation_terminal:
                             await asyncio.to_thread(
                                 self._kanban_unsub, sub, board_slug,
                             )
@@ -691,6 +703,21 @@ class GatewayKanbanWatchersMixin:
         in-flight ``to_thread`` returns on its own after the current
         ``dispatch_once`` call finishes (typically <1ms on an idle board).
         """
+        # Persist this process's source/PID marker and reconcile interrupted
+        # external activation before reading dispatcher policy or performing a
+        # normal board tick. A healthy new generation can finish a
+        # crash-interrupted result write and arm exactly one verifier; unsafe
+        # pending state remains visible to dispatch_once's fail-closed gate.
+        try:
+            from hermes_cli.kanban_generation import register_gateway_runtime
+
+            await asyncio.to_thread(register_gateway_runtime)
+        except Exception as exc:
+            logger.error(
+                "kanban dispatcher: gateway generation reconciliation failed: %s",
+                exc,
+            )
+
         # Read config once at boot. If the user flips the flag later, they
         # restart the gateway; same pattern as every other background
         # watcher here. Honours HERMES_KANBAN_DISPATCH_IN_GATEWAY env var

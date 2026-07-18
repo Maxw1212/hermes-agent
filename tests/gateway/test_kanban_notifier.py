@@ -123,6 +123,59 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
     assert adapter2.handled == []
 
 
+def test_generation_progress_then_failure_delivers_exactly_once_and_unsubscribes(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "generation-notify.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="generation verifier", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="telegram",
+            chat_id="chat-1",
+            thread_id="839",
+        )
+        kb._append_event(
+            conn,
+            tid,
+            "generation_in_progress",
+            {"transaction_id": "g_0123456789abcdef"},
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert [item["text"].splitlines()[0] for item in adapter.sent] == ["IN PROGRESS"]
+    conn = kb.connect()
+    try:
+        assert len(kb.list_notify_subs(conn, tid)) == 1
+        kb._append_event(
+            conn,
+            tid,
+            "generation_failed",
+            {"transaction_id": "g_0123456789abcdef"},
+        )
+    finally:
+        conn.close()
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert [item["text"].splitlines()[0] for item in adapter.sent] == [
+        "IN PROGRESS",
+        "FAILED",
+    ]
+    conn = kb.connect()
+    try:
+        assert kb.list_notify_subs(conn, tid) == []
+    finally:
+        conn.close()
+
+
 def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypatch):
     db_path = tmp_path / "adapter-disconnect.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))

@@ -190,6 +190,72 @@ class FailingAdapter:
         raise RuntimeError("simulated send failure")
 
 
+class FailOnceAdapter(RecordingAdapter):
+    async def send(self, chat_id, text, metadata=None):
+        if not self.sent:
+            self.sent.append({"failed": True})
+            raise RuntimeError("simulated first-attempt failure")
+        await super().send(chat_id, text, metadata=metadata)
+
+
+def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monkeypatch):
+    """Disposable acceptance for the incident's exact Telegram topic."""
+    db_path = tmp_path / "exact-topic.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="exact-origin acceptance",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "1899553625",
+                "thread_id": "839",
+                "notifier_profile": None,
+            },
+        )
+        kb.complete_task(conn, tid, summary="verified synthesis")
+        result = kb.terminal_control_tick(conn)
+        assert result.completed == [tid]
+        source_event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (tid,),
+        ).fetchone()["id"]
+    finally:
+        conn.close()
+
+    adapter = FailOnceAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    successful = [item for item in adapter.sent if not item.get("failed")]
+    assert len(successful) == 1
+    assert successful[0]["chat_id"] == "1899553625"
+    assert successful[0]["metadata"] == {"thread_id": "839"}
+
+    conn = kb.connect()
+    try:
+        acknowledgements = conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id=? AND kind='notification_delivered'",
+            (tid,),
+        ).fetchall()
+        failures = conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id=? AND kind='notification_delivery_failed'",
+            (tid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(acknowledgements) == 1
+    assert __import__("json").loads(acknowledgements[0]["payload"])["event_id"] == source_event
+    assert len(failures) == 1
+
+
 def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):
     """A raising adapter rewinds the claim so the next tick can retry.
 

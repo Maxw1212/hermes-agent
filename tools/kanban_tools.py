@@ -1253,6 +1253,17 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     We never want a notification bookkeeping failure to fail the
     kanban_create that the agent is mid-conversation about.
     """
+    # create_task atomically persists exact gateway origin subscriptions before
+    # a ready card can race into dispatch. Those required rows are not subject
+    # to the legacy best-effort opt-out used by local TUI subscriptions.
+    try:
+        from hermes_cli import kanban_db as _origin_kb
+        task = _origin_kb.get_task(conn, task_id)
+        if task and task.delivery_required:
+            return bool(_origin_kb.list_notify_subs(conn, task_id))
+    except Exception:
+        pass
+
     try:
         cfg = load_config()
         if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):

@@ -2195,12 +2195,10 @@ def test_create_does_not_subscribe_in_cli_session(monkeypatch, worker_env):
     assert _list_subs_for_task(d["task_id"]) == []
 
 
-def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env, tmp_path):
-    """The config gate kanban.auto_subscribe_on_create=false must
-    suppress auto-subscription even when the session has a delivery
-    channel. This is the knob that addresses the upstream design
-    concern from PR #19718 (reverted in #19721) — users who want
-    explicit kanban_notify-subscribe calls per task get that."""
+def test_create_gateway_origin_is_required_even_when_legacy_gate_is_false(
+    monkeypatch, worker_env, tmp_path,
+):
+    """The legacy best-effort gate cannot sever an exact gateway origin."""
     # worker_env already created <tmp>/.hermes; use a fresh sibling
     # home to avoid mkdir() colliding with the worker's directory.
     home = tmp_path / "gate-home" / ".hermes"
@@ -2219,9 +2217,12 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     })
     d = json.loads(out)
     assert d["ok"] is True
-    assert d["subscribed"] is False, d
+    assert d["subscribed"] is True, d
 
-    assert _list_subs_for_task(d["task_id"]) == []
+    subs = _list_subs_for_task(d["task_id"])
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "discord"
+    assert subs[0]["chat_id"] == "channel-1"
 
 
 def test_create_partial_session_context_no_subscribe(monkeypatch, worker_env):
@@ -2243,11 +2244,10 @@ def test_create_partial_session_context_no_subscribe(monkeypatch, worker_env):
     assert d["subscribed"] is False, d
 
 
-def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worker_env):
-    """If add_notify_sub itself raises (e.g. DB locked, schema drift),
-    _maybe_auto_subscribe must NOT bubble that up and fail the parent
-    kanban_create. The function returns False and the parent create
-    still succeeds with subscribed=False."""
+def test_required_origin_does_not_depend_on_late_add_notify_sub(
+    monkeypatch, worker_env,
+):
+    """Required origin is atomic with creation, not a late best-effort write."""
     from tools import kanban_tools as kt
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
@@ -2265,7 +2265,11 @@ def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worke
     })
     d = json.loads(out)
     assert d["ok"] is True, d
-    assert d["subscribed"] is False, d
+    assert d["subscribed"] is True, d
+    subs = _list_subs_for_task(d["task_id"])
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "chat-42"
 
 
 # ---------------------------------------------------------------------------

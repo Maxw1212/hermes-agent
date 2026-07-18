@@ -1493,13 +1493,13 @@ DEFAULT_CONFIG = {
     # implementations. Per-platform notification opt-out is handled by the
     # kanban dashboard (see ``hermes dashboard`` -> Notifications).
     "kanban": {
-        # Auto-subscribe the originating gateway/TUI session to task
+        # Auto-subscribe the originating local TUI session to task
         # completion + block events when ``kanban_create`` is called from
         # inside a session that has a persistent delivery channel. The
         # agent that dispatched the task will get notified automatically
         # instead of having to poll. Disable to mirror pre-feature
-        # behaviour — e.g. for a profile that prefers explicit
-        # ``kanban_notify-subscribe`` calls per task.
+        # behaviour for local UI sessions. Exact gateway origins are durable
+        # task protocol metadata and are always persisted before dispatch.
         "auto_subscribe_on_create": True,
     },
 

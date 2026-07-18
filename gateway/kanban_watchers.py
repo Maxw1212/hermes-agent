@@ -197,11 +197,8 @@ class GatewayKanbanWatchersMixin:
         # task is genuinely done lets the cursor (advanced atomically by
         # claim_unseen_events_for_sub) handle dedup, and any retry-loop
         # event reaches the user.
-        # Per-subscription send-failure counter. Adapter.send raising
-        # means the chat is dead (deleted, bot kicked, etc.) — after N
-        # consecutive send failures the sub is dropped so we don't spin
-        # against a dead chat every 5 seconds forever.
-        MAX_SEND_FAILURES = 3
+        # Failure counts are diagnostic only. Exact-origin subscriptions stay
+        # retryable until an adapter confirms delivery.
         sub_fail_counts: dict[tuple, int] = getattr(
             self, "_kanban_sub_fail_counts", {}
         )
@@ -288,7 +285,7 @@ class GatewayKanbanWatchersMixin:
                                         sub.get("task_id"), platform or "<missing>",
                                     )
                                     continue
-                                old_cursor, cursor, events = _kb.claim_unseen_events_for_sub(
+                                old_cursor, cursor, claim_token, events = _kb.claim_unseen_events_for_sub(
                                     conn,
                                     task_id=sub["task_id"],
                                     platform=sub["platform"],
@@ -307,6 +304,7 @@ class GatewayKanbanWatchersMixin:
                                     "sub": sub,
                                     "old_cursor": old_cursor,
                                     "cursor": cursor,
+                                    "claim_token": claim_token,
                                     "events": events,
                                     "task": task,
                                     "board": slug,
@@ -328,6 +326,7 @@ class GatewayKanbanWatchersMixin:
                         # we don't replay forever.
                         await asyncio.to_thread(
                             self._kanban_advance, sub, d["cursor"], board_slug,
+                            d.get("claim_token"),
                         )
                         continue
                     sub_profile = sub.get("notifier_profile") or ""
@@ -352,11 +351,13 @@ class GatewayKanbanWatchersMixin:
                             d["cursor"],
                             d.get("old_cursor", 0),
                             board_slug,
+                            d.get("claim_token"),
                         )
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
                     delivery_kinds = {event.kind for event in d["events"]}
+                    delivered_event_ids: list[int] = []
                     for ev in d["events"]:
                         kind = ev.kind
                         # The reaper emits protocol_violation followed by
@@ -441,6 +442,7 @@ class GatewayKanbanWatchersMixin:
                                     )
                             # Reset the failure counter on success.
                             sub_fail_counts.pop(sub_key, None)
+                            delivered_event_ids.append(ev.id)
                         except Exception as exc:
                             await asyncio.to_thread(
                                 self._kanban_record_delivery,
@@ -450,43 +452,33 @@ class GatewayKanbanWatchersMixin:
                             sub_fail_counts[sub_key] = fails
                             logger.warning(
                                 "kanban notifier: send failed for %s on %s "
-                                "(attempt %d/%d): %s",
-                                sub["task_id"], platform_str, fails,
-                                MAX_SEND_FAILURES, exc,
+                                "(retryable attempt %d): %s",
+                                sub["task_id"], platform_str, fails, exc,
                             )
-                            if fails >= MAX_SEND_FAILURES:
-                                logger.warning(
-                                    "kanban notifier: dropping subscription "
-                                    "%s on %s after %d consecutive send failures",
-                                    sub["task_id"], platform_str, fails,
-                                )
-                                await asyncio.to_thread(self._kanban_unsub, sub, board_slug)
-                                sub_fail_counts.pop(sub_key, None)
-                            else:
-                                await asyncio.to_thread(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                )
-                            # Rewind the pre-send claim on transient failure so
-                            # a later tick can retry. After too many failures,
-                            # dropping the subscription is the terminal action.
+                            await asyncio.to_thread(
+                                self._kanban_rewind,
+                                sub,
+                                d["cursor"],
+                                d.get("old_cursor", 0),
+                                board_slug,
+                                d.get("claim_token"),
+                            )
                             break
                     else:
                         # All events delivered; persist one acknowledgement per
                         # semantic event, then advance the dedup cursor.
-                        await asyncio.to_thread(
-                            self._kanban_record_delivery,
-                            sub,
-                            [event.id for event in d["events"]],
-                            True,
-                            None,
-                            board_slug,
-                        )
+                        if delivered_event_ids:
+                            await asyncio.to_thread(
+                                self._kanban_record_delivery,
+                                sub,
+                                delivered_event_ids,
+                                True,
+                                None,
+                                board_slug,
+                            )
                         await asyncio.to_thread(
                             self._kanban_advance, sub, d["cursor"], board_slug,
+                            d.get("claim_token"),
                         )
                         # Unsubscribe only when the task has reached a truly
                         # final status (done / archived). For blocked /
@@ -584,6 +576,7 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_advance(
         self, sub: dict, cursor: int, board: Optional[str] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         """Sync helper: advance a subscription's cursor. Runs in to_thread.
 
@@ -600,6 +593,7 @@ class GatewayKanbanWatchersMixin:
                 chat_id=sub["chat_id"],
                 thread_id=sub.get("thread_id") or "",
                 new_cursor=cursor,
+                claim_token=claim_token,
             )
         finally:
             conn.close()
@@ -624,6 +618,7 @@ class GatewayKanbanWatchersMixin:
         claimed_cursor: int,
         old_cursor: int,
         board: Optional[str] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         """Sync helper: undo a claimed notification cursor after send failure."""
         from hermes_cli import kanban_db as _kb
@@ -637,6 +632,7 @@ class GatewayKanbanWatchersMixin:
                 thread_id=sub.get("thread_id") or "",
                 claimed_cursor=claimed_cursor,
                 old_cursor=old_cursor,
+                claim_token=claim_token,
             )
         finally:
             conn.close()

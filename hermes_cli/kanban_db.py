@@ -916,6 +916,12 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    delivery_required: bool = False
+    delivery_platform: Optional[str] = None
+    delivery_chat_id: Optional[str] = None
+    delivery_thread_id: str = ""
+    delivery_user_id: Optional[str] = None
+    delivery_profile: Optional[str] = None
     resources: list[dict] = field(default_factory=list)
     resource_wait_reason: Optional[str] = None
 
@@ -1001,6 +1007,26 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            delivery_required=(
+                bool(row["delivery_required"])
+                if "delivery_required" in keys else False
+            ),
+            delivery_platform=(
+                row["delivery_platform"] if "delivery_platform" in keys else None
+            ),
+            delivery_chat_id=(
+                row["delivery_chat_id"] if "delivery_chat_id" in keys else None
+            ),
+            delivery_thread_id=(
+                row["delivery_thread_id"]
+                if "delivery_thread_id" in keys and row["delivery_thread_id"] else ""
+            ),
+            delivery_user_id=(
+                row["delivery_user_id"] if "delivery_user_id" in keys else None
+            ),
+            delivery_profile=(
+                row["delivery_profile"] if "delivery_profile" in keys else None
             ),
         )
 
@@ -1179,7 +1205,16 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Exact return address for substantial user-originated work. These fields
+    -- are durable task metadata, not merely a best-effort notifier cursor, so
+    -- child/remediation cards can inherit the destination atomically.
+    delivery_required   INTEGER NOT NULL DEFAULT 0,
+    delivery_platform   TEXT,
+    delivery_chat_id    TEXT,
+    delivery_thread_id  TEXT NOT NULL DEFAULT '',
+    delivery_user_id    TEXT,
+    delivery_profile    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1302,6 +1337,9 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     notifier_profile TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
+    claim_token   TEXT,
+    claim_event_id INTEGER,
+    claim_expires INTEGER,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
@@ -2033,6 +2071,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    delivery_columns = {
+        "delivery_required": "delivery_required INTEGER NOT NULL DEFAULT 0",
+        "delivery_platform": "delivery_platform TEXT",
+        "delivery_chat_id": "delivery_chat_id TEXT",
+        "delivery_thread_id": "delivery_thread_id TEXT NOT NULL DEFAULT ''",
+        "delivery_user_id": "delivery_user_id TEXT",
+        "delivery_profile": "delivery_profile TEXT",
+    }
+    for name, definition in delivery_columns.items():
+        if name not in cols:
+            _add_column_if_missing(conn, "tasks", name, definition)
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2053,6 +2103,21 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     ev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_events)")}
     if "run_id" not in ev_cols:
         _add_column_if_missing(conn, "task_events", "run_id", "run_id INTEGER")
+
+    notify_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_notify_subs'"
+    ).fetchone()
+    if notify_table_exists:
+        notify_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(kanban_notify_subs)")
+        }
+        for name, definition in {
+            "claim_token": "claim_token TEXT",
+            "claim_event_id": "claim_event_id INTEGER",
+            "claim_expires": "claim_expires INTEGER",
+        }.items():
+            if name not in notify_cols:
+                _add_column_if_missing(conn, "kanban_notify_subs", name, definition)
 
     # Same ordering rule as the additive ``tasks`` indexes above: create the
     # index after the additive column migration so legacy ``task_events``
@@ -2852,6 +2917,65 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _normalize_delivery_origin(origin: Optional[dict[str, Any]]) -> Optional[dict[str, str]]:
+    if not origin:
+        return None
+    platform = str(origin.get("platform") or "").strip().lower()
+    chat_id = str(origin.get("chat_id") or "").strip()
+    if not platform or not chat_id:
+        return None
+    return {
+        "platform": platform,
+        "chat_id": chat_id,
+        "thread_id": str(origin.get("thread_id") or "").strip(),
+        "user_id": str(origin.get("user_id") or "").strip(),
+        "notifier_profile": str(origin.get("notifier_profile") or "").strip(),
+    }
+
+
+def _session_delivery_origin() -> Optional[dict[str, str]]:
+    """Return the exact gateway destination bound to the current context."""
+    try:
+        from gateway.session_context import async_delivery_supported, get_session_env
+
+        if not async_delivery_supported():
+            return None
+
+        return _normalize_delivery_origin({
+            "platform": get_session_env("HERMES_SESSION_PLATFORM", ""),
+            "chat_id": get_session_env("HERMES_SESSION_CHAT_ID", ""),
+            "thread_id": get_session_env("HERMES_SESSION_THREAD_ID", ""),
+            "user_id": get_session_env("HERMES_SESSION_USER_ID", ""),
+            "notifier_profile": (
+                get_session_env("HERMES_SESSION_PROFILE", "")
+                or os.environ.get("HERMES_PROFILE", "")
+            ),
+        })
+    except Exception:
+        return None
+
+
+def _stored_delivery_origin(
+    conn: sqlite3.Connection, task_id: Optional[str],
+) -> Optional[dict[str, str]]:
+    if not task_id:
+        return None
+    row = conn.execute(
+        "SELECT delivery_platform, delivery_chat_id, delivery_thread_id, "
+        "delivery_user_id, delivery_profile FROM tasks WHERE id=?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _normalize_delivery_origin({
+        "platform": row["delivery_platform"],
+        "chat_id": row["delivery_chat_id"],
+        "thread_id": row["delivery_thread_id"],
+        "user_id": row["delivery_user_id"],
+        "notifier_profile": row["delivery_profile"],
+    })
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -2877,6 +3001,8 @@ def create_task(
     board: Optional[str] = None,
     project_id: Optional[str] = None,
     resources: Optional[Iterable[Any]] = None,
+    delivery_origin: Optional[dict[str, Any]] = None,
+    delivery_required: Optional[bool] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2962,6 +3088,28 @@ def create_task(
                 project_repo = str(project_obj.primary_path)
 
     parents = tuple(p for p in parents if p)
+
+    # Resolve once before the insert transaction. Explicit caller metadata wins;
+    # otherwise use the bound gateway context, the current worker's source card,
+    # or a linked parent. This covers user-created roots plus child,
+    # continuation, remediation, and verifier cards without relying on every
+    # caller to remember a second subscription write.
+    resolved_origin = _normalize_delivery_origin(delivery_origin)
+    if resolved_origin is None:
+        resolved_origin = _session_delivery_origin()
+    if resolved_origin is None:
+        resolved_origin = _stored_delivery_origin(
+            conn, os.environ.get("HERMES_KANBAN_TASK")
+        )
+    if resolved_origin is None:
+        for parent_id in parents:
+            resolved_origin = _stored_delivery_origin(conn, parent_id)
+            if resolved_origin is not None:
+                break
+    if delivery_required is None:
+        delivery_required = resolved_origin is not None
+    if delivery_required and resolved_origin is None:
+        raise ValueError("delivery_required needs an exact platform and chat_id")
 
     # Normalise + validate skills: strip whitespace, drop empties, dedupe
     # (preserving order). Refuse commas inside a single name so we don't
@@ -3141,8 +3289,10 @@ def create_task(
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        delivery_required, delivery_platform, delivery_chat_id,
+                        delivery_thread_id, delivery_user_id, delivery_profile
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3165,8 +3315,32 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        1 if delivery_required else 0,
+                        resolved_origin["platform"] if resolved_origin else None,
+                        resolved_origin["chat_id"] if resolved_origin else None,
+                        resolved_origin["thread_id"] if resolved_origin else "",
+                        resolved_origin["user_id"] if resolved_origin else None,
+                        resolved_origin["notifier_profile"] if resolved_origin else None,
                     ),
                 )
+                if resolved_origin is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO kanban_notify_subs
+                            (task_id, platform, chat_id, thread_id, user_id,
+                             notifier_profile, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            task_id,
+                            resolved_origin["platform"],
+                            resolved_origin["chat_id"],
+                            resolved_origin["thread_id"],
+                            resolved_origin["user_id"] or None,
+                            resolved_origin["notifier_profile"] or None,
+                            now,
+                        ),
+                    )
                 for pid in parents:
                     conn.execute(
                         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
@@ -3340,6 +3514,42 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
             "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
             (parent_id, child_id),
         )
+        parent_origin = _stored_delivery_origin(conn, parent_id)
+        child_row = conn.execute(
+            "SELECT delivery_platform, delivery_chat_id FROM tasks WHERE id=?",
+            (child_id,),
+        ).fetchone()
+        if (
+            parent_origin is not None
+            and child_row is not None
+            and not child_row["delivery_platform"]
+            and not child_row["delivery_chat_id"]
+        ):
+            conn.execute(
+                """
+                UPDATE tasks SET delivery_required=1, delivery_platform=?,
+                    delivery_chat_id=?, delivery_thread_id=?, delivery_user_id=?,
+                    delivery_profile=? WHERE id=?
+                """,
+                (
+                    parent_origin["platform"], parent_origin["chat_id"],
+                    parent_origin["thread_id"], parent_origin["user_id"] or None,
+                    parent_origin["notifier_profile"] or None, child_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO kanban_notify_subs
+                    (task_id, platform, chat_id, thread_id, user_id,
+                     notifier_profile, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    child_id, parent_origin["platform"], parent_origin["chat_id"],
+                    parent_origin["thread_id"], parent_origin["user_id"] or None,
+                    parent_origin["notifier_profile"] or None, int(time.time()),
+                ),
+            )
         # If child was ready but parent is not yet done, demote child to todo.
         parent_status = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (parent_id,)
@@ -4093,6 +4303,41 @@ def claim_task(
                 {"reason": "parents_not_done"},
             )
             return None
+        delivery = conn.execute(
+            "SELECT status, delivery_required, delivery_platform, delivery_chat_id, "
+            "delivery_thread_id, delivery_user_id, delivery_profile "
+            "FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if delivery and delivery["status"] == "ready" and delivery["delivery_required"]:
+            platform = str(delivery["delivery_platform"] or "").strip().lower()
+            chat_id = str(delivery["delivery_chat_id"] or "").strip()
+            if not platform or not chat_id:
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', block_kind='capability' "
+                    "WHERE id=? AND status='ready'",
+                    (task_id,),
+                )
+                payload = {"reason": "missing_required_delivery_origin"}
+                _append_event(conn, task_id, "protocol_violation", payload)
+                _append_event(conn, task_id, "control_needs_max", payload)
+                return None
+            # Exact origin metadata is authoritative. Self-heal a missing
+            # subscription before dispatch so a manual unsubscribe or legacy
+            # partial write cannot silently sever the return path.
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO kanban_notify_subs
+                    (task_id, platform, chat_id, thread_id, user_id,
+                     notifier_profile, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id, platform, chat_id,
+                    str(delivery["delivery_thread_id"] or ""),
+                    delivery["delivery_user_id"], delivery["delivery_profile"], now,
+                ),
+            )
         # Defensive: if a prior run somehow leaked (invariant violation from
         # an unknown code path), close it as 'reclaimed' so we don't strand
         # it when the CAS resets the pointer below. No-op when the invariant
@@ -7389,6 +7634,17 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 session_id=task.session_id,
                 board=get_current_board(),
                 resources=resources,
+                delivery_required=task.delivery_required,
+                delivery_origin=(
+                    {
+                        "platform": task.delivery_platform,
+                        "chat_id": task.delivery_chat_id,
+                        "thread_id": task.delivery_thread_id,
+                        "user_id": task.delivery_user_id,
+                        "notifier_profile": task.delivery_profile,
+                    }
+                    if task.delivery_platform and task.delivery_chat_id else None
+                ),
             )
         with write_txn(conn):
             conn.execute(
@@ -10655,30 +10911,28 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
-) -> tuple[int, int, list[Event]]:
+) -> tuple[int, int, Optional[str], list[Event]]:
     """Atomically claim unseen notification events for one subscription.
 
-    Returns ``(old_cursor, new_cursor, events)``. When events are returned,
-    ``kanban_notify_subs.last_event_id`` has already been advanced to
-    ``new_cursor`` inside a ``BEGIN IMMEDIATE`` transaction. That makes the
-    notifier's read/claim step single-owner across multiple gateway watcher
-    processes pointed at the same board DB: concurrent watchers serialize on
-    SQLite's writer lock, and only the first process sees and claims a given
-    event range.
-
-    Callers should send the claimed events, then either leave the cursor at
-    ``new_cursor`` on success or call :func:`rewind_notify_cursor` if delivery
-    failed before any terminal unsubscribe removed the row.
+    Returns ``(old_cursor, new_cursor, claim_token, events)``. The delivered
+    cursor is deliberately NOT advanced before adapter success. Instead a
+    short durable lease makes the range single-owner across gateway processes.
+    The token must be supplied to advance/release so an expired claimant cannot
+    acknowledge a newer retry's lease.
     """
     with write_txn(conn):
         row = conn.execute(
-            "SELECT last_event_id FROM kanban_notify_subs "
+            "SELECT last_event_id, claim_token, claim_expires "
+            "FROM kanban_notify_subs "
             "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
             (task_id, platform, chat_id, thread_id or ""),
         ).fetchone()
         if row is None:
-            return 0, 0, []
+            return 0, 0, None, []
         old_cursor = int(row["last_event_id"])
+        now = int(time.time())
+        if row["claim_token"] and int(row["claim_expires"] or 0) > now:
+            return old_cursor, old_cursor, None, []
         new_cursor, events = unseen_events_for_sub(
             conn,
             task_id=task_id,
@@ -10688,7 +10942,7 @@ def claim_unseen_events_for_sub(
             kinds=kinds,
         )
         if not events:
-            return old_cursor, old_cursor, []
+            return old_cursor, old_cursor, None, []
 
         # Claim through at most one user-visible control decision. Raw
         # stop/retry events before it are cursor-only: the notifier consumes
@@ -10707,13 +10961,18 @@ def claim_unseen_events_for_sub(
         else:
             claimed_events = events[:visible_index + 1]
         new_cursor = claimed_events[-1].id
+        claim_token = secrets.token_hex(16)
         conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? "
+            "UPDATE kanban_notify_subs SET claim_token = ?, claim_event_id = ?, "
+            "claim_expires = ? "
             "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
-            "AND last_event_id = ?",
-            (int(new_cursor), task_id, platform, chat_id, thread_id or "", int(old_cursor)),
+            "AND last_event_id = ? AND (claim_token IS NULL OR claim_expires <= ?)",
+            (
+                claim_token, int(new_cursor), now + 120,
+                task_id, platform, chat_id, thread_id or "", int(old_cursor), now,
+            ),
         )
-        return old_cursor, new_cursor, claimed_events
+        return old_cursor, new_cursor, claim_token, claimed_events
 
 
 def advance_notify_cursor(
@@ -10724,13 +10983,26 @@ def advance_notify_cursor(
     chat_id: str,
     thread_id: Optional[str] = None,
     new_cursor: int,
+    claim_token: Optional[str] = None,
 ) -> None:
     with write_txn(conn):
-        conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? "
-            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
-            (int(new_cursor), task_id, platform, chat_id, thread_id or ""),
-        )
+        if claim_token:
+            conn.execute(
+                "UPDATE kanban_notify_subs SET last_event_id = ?, claim_token=NULL, "
+                "claim_event_id=NULL, claim_expires=NULL "
+                "WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=? "
+                "AND claim_token=? AND claim_event_id=?",
+                (
+                    int(new_cursor), task_id, platform, chat_id, thread_id or "",
+                    claim_token, int(new_cursor),
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE kanban_notify_subs SET last_event_id = ? "
+                "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                (int(new_cursor), task_id, platform, chat_id, thread_id or ""),
+            )
 
 
 def rewind_notify_cursor(
@@ -10742,23 +11014,31 @@ def rewind_notify_cursor(
     thread_id: Optional[str] = None,
     claimed_cursor: int,
     old_cursor: int,
+    claim_token: Optional[str] = None,
 ) -> bool:
-    """Undo a notification claim when delivery fails.
-
-    The CAS guard only rewinds if no later notifier advanced the row after our
-    claim. This keeps retry behavior for transient send failures without
-    clobbering newer progress.
-    """
+    """Release a notification lease after delivery failure."""
     with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? "
-            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
-            "AND last_event_id = ?",
-            (
-                int(old_cursor), task_id, platform, chat_id, thread_id or "",
-                int(claimed_cursor),
-            ),
-        )
+        if claim_token:
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET claim_token=NULL, claim_event_id=NULL, "
+                "claim_expires=NULL WHERE task_id=? AND platform=? AND chat_id=? "
+                "AND thread_id=? AND claim_token=? AND claim_event_id=? "
+                "AND last_event_id=?",
+                (
+                    task_id, platform, chat_id, thread_id or "", claim_token,
+                    int(claimed_cursor), int(old_cursor),
+                ),
+            )
+        else:
+            # Backward-compatible cleanup for direct callers from before leases.
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET last_event_id=? WHERE task_id=? "
+                "AND platform=? AND chat_id=? AND thread_id=? AND last_event_id=?",
+                (
+                    int(old_cursor), task_id, platform, chat_id, thread_id or "",
+                    int(claimed_cursor),
+                ),
+            )
     return cur.rowcount > 0
 
 

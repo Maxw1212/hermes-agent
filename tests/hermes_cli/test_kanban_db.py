@@ -189,6 +189,10 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
             row["name"]
             for row in migrated.execute("PRAGMA table_info(task_events)")
         }
+        notify_columns = {
+            row["name"]
+            for row in migrated.execute("PRAGMA table_info(kanban_notify_subs)")
+        }
         indexes = {
             row["name"]
             for row in migrated.execute(
@@ -200,7 +204,14 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
     assert "session_id" in task_columns
     assert "tenant" in task_columns
     assert "idempotency_key" in task_columns
+    assert {
+        "delivery_required", "delivery_platform", "delivery_chat_id",
+        "delivery_thread_id", "delivery_user_id", "delivery_profile",
+    }.issubset(task_columns)
     assert "run_id" in event_columns
+    assert {"claim_token", "claim_event_id", "claim_expires"}.issubset(
+        notify_columns
+    )
     # And their indexes — the regression scope of this test:
     assert "idx_tasks_session_id" in indexes
     assert "idx_tasks_tenant" in indexes
@@ -229,6 +240,77 @@ def test_create_task_with_parent_is_todo_until_parent_done(kanban_home):
         assert kb.get_task(conn, c).status == "todo"
         kb.complete_task(conn, p, result="ok")
         assert kb.get_task(conn, c).status == "ready"
+
+
+def test_delivery_origin_is_persisted_and_inherited_by_children(kanban_home):
+    origin = {
+        "platform": "telegram",
+        "chat_id": "1899553625",
+        "thread_id": "839",
+        "user_id": "max",
+        "notifier_profile": "platform-dev",
+    }
+    with kb.connect() as conn:
+        parent = kb.create_task(
+            conn,
+            title="user-originated work",
+            assignee="platform-dev",
+            delivery_origin=origin,
+            delivery_required=True,
+        )
+        child = kb.create_task(
+            conn,
+            title="agent-created child",
+            assignee="platform-dev",
+            parents=[parent],
+        )
+
+        parent_task = kb.get_task(conn, parent)
+        child_task = kb.get_task(conn, child)
+        child_subs = kb.list_notify_subs(conn, child)
+
+    assert parent_task.delivery_required is True
+    assert child_task.delivery_required is True
+    assert child_task.delivery_platform == "telegram"
+    assert child_task.delivery_chat_id == "1899553625"
+    assert child_task.delivery_thread_id == "839"
+    assert len(child_subs) == 1
+    assert child_subs[0]["chat_id"] == "1899553625"
+    assert child_subs[0]["thread_id"] == "839"
+
+    with kb.connect() as conn:
+        linked_child = kb.create_task(conn, title="linked later", assignee="reviewer")
+        kb.link_tasks(conn, parent, linked_child)
+        linked = kb.get_task(conn, linked_child)
+        linked_subs = kb.list_notify_subs(conn, linked_child)
+    assert linked is not None
+    assert linked.delivery_required is True
+    assert linked.delivery_platform == "telegram"
+    assert linked.delivery_chat_id == "1899553625"
+    assert linked.delivery_thread_id == "839"
+    assert len(linked_subs) == 1
+    assert linked_subs[0]["thread_id"] == "839"
+
+
+def test_claim_rejects_required_delivery_without_exact_origin(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="broken origin", assignee="worker")
+        conn.execute(
+            "UPDATE tasks SET delivery_required=1, delivery_platform=NULL, "
+            "delivery_chat_id=NULL WHERE id=?",
+            (tid,),
+        )
+
+        assert kb.claim_task(conn, tid) is None
+        task = kb.get_task(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert task.status == "blocked"
+    assert any(
+        event.kind == "protocol_violation"
+        and event.payload["reason"] == "missing_required_delivery_origin"
+        for event in events
+    )
 
 
 def test_create_task_unknown_parent_errors(kanban_home):

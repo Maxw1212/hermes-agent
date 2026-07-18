@@ -589,7 +589,7 @@ def test_notify_claim_is_single_owner_and_rewindable(kanban_home):
         kb.add_notify_sub(conn1, task_id=tid, platform="telegram", chat_id="123")
         kb.complete_task(conn1, tid, result="ok")
 
-        old_cursor, claimed_cursor, events = kb.claim_unseen_events_for_sub(
+        old_cursor, claimed_cursor, claim_token, events = kb.claim_unseen_events_for_sub(
             conn1,
             task_id=tid,
             platform="telegram",
@@ -598,11 +598,14 @@ def test_notify_claim_is_single_owner_and_rewindable(kanban_home):
         )
         assert old_cursor == 0
         assert claimed_cursor > old_cursor
+        assert claim_token
         assert [ev.kind for ev in events] == ["completed"]
+        sub = kb.list_notify_subs(conn1, tid)[0]
+        assert sub["last_event_id"] == 0
 
-        # A concurrent notifier instance sees the advanced cursor and cannot
-        # claim/send the same event range.
-        _, _, duplicate_events = kb.claim_unseen_events_for_sub(
+        # A concurrent notifier sees the durable lease (not a false delivered
+        # cursor) and cannot claim/send the same event range.
+        _, _, _, duplicate_events = kb.claim_unseen_events_for_sub(
             conn2,
             task_id=tid,
             platform="telegram",
@@ -618,6 +621,7 @@ def test_notify_claim_is_single_owner_and_rewindable(kanban_home):
             chat_id="123",
             claimed_cursor=claimed_cursor,
             old_cursor=old_cursor,
+            claim_token=claim_token,
         ) is True
         _, retried_events = kb.unseen_events_for_sub(
             conn2,

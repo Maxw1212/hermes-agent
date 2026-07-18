@@ -75,6 +75,16 @@ def _smoke_process_tree(kb) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="hermes-terminal-control-") as td:
+        # Isolate the disposable graph from a dispatcher-spawned caller.  In
+        # particular, inherited run/task IDs would make worker mutation guards
+        # correctly reject the synthetic task transitions below.
+        for key in (
+            "HERMES_KANBAN_TASK",
+            "HERMES_KANBAN_RUN_ID",
+            "HERMES_KANBAN_WORKSPACE",
+            "HERMES_KANBAN_CLAIM_LOCK",
+        ):
+            os.environ.pop(key, None)
         os.environ["HERMES_HOME"] = td
         os.environ["HERMES_KANBAN_BOARD"] = "default"
 

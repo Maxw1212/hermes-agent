@@ -2359,6 +2359,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "timed_out": res.timed_out,
             "stale": res.stale,
             "auto_blocked": res.auto_blocked,
+            "control_completed": res.control_completed,
+            "control_remediations_created": res.control_remediations_created,
+            "control_remediations_reused": res.control_remediations_reused,
+            "control_needs_max": res.control_needs_max,
             "promoted": res.promoted,
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws}
@@ -2386,6 +2390,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Auto-blocked: {len(res.auto_blocked)}")
     if res.auto_blocked:
         print(f"  {', '.join(res.auto_blocked)}")
+    print(f"Verified:     {len(res.control_completed)}")
+    print(f"Remediations: {len(res.control_remediations_created) + len(res.control_remediations_reused)}")
+    print(f"Needs Max:    {len(res.control_needs_max)}")
     print(f"Promoted:     {res.promoted}")
     print(f"Spawned:      {len(res.spawned)}")
     for tid, who, ws in res.spawned:
@@ -2508,6 +2515,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         did_work = (
             res.reclaimed or res.crashed or res.timed_out or res.promoted
             or res.spawned or res.auto_blocked or res.stale
+            or res.control_completed or res.control_remediations_created
+            or res.control_remediations_reused or res.control_needs_max
         )
         if did_work:
             print(
@@ -2515,7 +2524,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                 f"reclaimed={res.reclaimed} crashed={len(res.crashed)} "
                 f"timed_out={len(res.timed_out)} stale={len(res.stale)} "
                 f"promoted={res.promoted} spawned={len(res.spawned)} "
-                f"auto_blocked={len(res.auto_blocked)}",
+                f"auto_blocked={len(res.auto_blocked)} "
+                f"verified={len(res.control_completed)} "
+                f"remediations={len(res.control_remediations_created) + len(res.control_remediations_reused)} "
+                f"needs_max={len(res.control_needs_max)}",
                 flush=True,
             )
 

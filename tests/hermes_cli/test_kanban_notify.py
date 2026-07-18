@@ -40,6 +40,7 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
         tid = kb.create_task(conn, title="test task", assignee="worker1")
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
         kb.complete_task(conn, tid, result="completed by agent")
+        kb.terminal_control_tick(conn)
     finally:
         conn.close()
 
@@ -68,7 +69,7 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
 
     fake_adapter.send.assert_called_once()
     call_msg = fake_adapter.send.call_args[0][1]
-    assert "completed" in call_msg
+    assert "verified complete" in call_msg
 
     conn = kb.connect()
     try:
@@ -80,7 +81,7 @@ async def test_notifier_unsubs_after_completed_event(kanban_home):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ["gave_up", "crashed", "timed_out"])
-async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
+async def test_notifier_raw_abnormal_events_wait_for_final_control_decision(kind, kanban_home):
     """
     Event kinds gave_up / crashed / timed_out send a notification but DO
     NOT delete the subscription. The dispatcher may respawn the task and
@@ -100,6 +101,10 @@ async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
         tid = kb.create_task(conn, title=f"test {kind} task", assignee="worker1")
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
         kb._append_event(conn, tid, kind=kind)
+        kb._append_event(
+            conn, tid, kind="control_needs_max",
+            payload={"reason": f"human decision after {kind}"},
+        )
     finally:
         conn.close()
 
@@ -126,9 +131,9 @@ async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
             timeout=10.0,
         )
 
-    # The user is notified about the abnormal event...
+    # Raw retry noise is silent; one final control decision is delivered.
     fake_adapter.send.assert_called_once()
-    assert kind.replace('_', ' ') in fake_adapter.send.call_args[0][1]
+    assert "needs Max" in fake_adapter.send.call_args[0][1]
 
     # ...but the subscription survives so a respawn-then-same-event cycle
     # reaches the user too. The cursor (last_event_id) advanced inside
@@ -150,7 +155,7 @@ async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
 
 
 @pytest.mark.asyncio
-async def test_notifier_second_blocked_delivers(kanban_home):
+async def test_notifier_second_needs_max_decision_delivers(kanban_home):
     """
     After the first blocked, should receive second blocked notification.
     """
@@ -188,6 +193,10 @@ async def test_notifier_second_blocked_delivers(kanban_home):
 
         # Cycle 1: blocked for one reason
         kb.block_task(conn, tid, reason="first block", kind="needs_input")
+        kb._append_event(
+            conn, tid, kind="control_needs_max",
+            payload={"reason": "first decision"},
+        )
     finally:
         conn.close()
 
@@ -209,6 +218,10 @@ async def test_notifier_second_blocked_delivers(kanban_home):
     try:
         kb.unblock_task(conn, tid)
         kb.block_task(conn, tid, reason="second block", kind="capability")
+        kb._append_event(
+            conn, tid, kind="control_needs_max",
+            payload={"reason": "second decision"},
+        )
     finally:
         conn.close()
 
@@ -218,11 +231,11 @@ async def test_notifier_second_blocked_delivers(kanban_home):
             timeout=10.0,
         )
 
-    blocked_deliveries = [m for m in delivered_msgs if "blocked" in m]
-    assert "second block" not in blocked_deliveries[0]
-    assert "second block" in blocked_deliveries[1]
+    blocked_deliveries = [m for m in delivered_msgs if "needs Max" in m]
+    assert "second decision" not in blocked_deliveries[0]
+    assert "second decision" in blocked_deliveries[1]
     assert len(blocked_deliveries) == 2, (
-        f"Should receive 2 blocked notification, but only get {len(blocked_deliveries)} count\n"
+        f"Should receive 2 NEEDS_MAX notifications, but only get {len(blocked_deliveries)} count\n"
         f"Message {delivered_msgs}"
     )
 
@@ -348,6 +361,7 @@ async def test_notifier_skips_subscription_owned_by_other_profile(kanban_home):
             notifier_profile="default",
         )
         kb.complete_task(conn, tid, result="done")
+        kb.terminal_control_tick(conn)
     finally:
         conn.close()
 
@@ -404,6 +418,7 @@ async def test_notifier_delivers_subscription_owned_by_current_profile(kanban_ho
             notifier_profile="default",
         )
         kb.complete_task(conn, tid, result="done")
+        kb.terminal_control_tick(conn)
     finally:
         conn.close()
 
@@ -533,6 +548,8 @@ async def test_notifier_uploads_artifacts_on_completion(kanban_home, tmp_path, m
         })
     finally:
         os.environ.pop("HERMES_KANBAN_TASK", None)
+    with kb.connect() as conn:
+        kb.terminal_control_tick(conn)
     import json as _json
     assert _json.loads(out)["ok"] is True
 
@@ -587,10 +604,9 @@ async def test_notifier_uploads_artifacts_on_completion(kanban_home, tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_path, monkeypatch):
-    """Missing artifact paths are silently skipped — they may have been
-    referenced by name only. The notifier must not crash and must still
-    deliver any artifacts that do exist."""
+async def test_notifier_missing_declared_artifact_routes_to_remediation(kanban_home, tmp_path, monkeypatch):
+    """A missing declared artifact prevents final notification and creates one
+    bounded verifier continuation instead of claiming verified completion."""
     import hermes_cli.kanban_db as kb
     from gateway.run import GatewayRunner
     from gateway.config import Platform
@@ -619,41 +635,12 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
         })
     finally:
         os.environ.pop("HERMES_KANBAN_TASK", None)
-
-    runner = object.__new__(GatewayRunner)
-    runner._running = True
-    runner._kanban_sub_fail_counts = {}
-
-    fake_adapter = MagicMock()
-    fake_adapter.name = "telegram"
-
-    documents_uploaded: list = []
-
-    async def _send(chat_id, msg, metadata=None):
-        runner._running = False
-
-    async def _send_document(chat_id, file_path, metadata=None, **_kw):
-        documents_uploaded.append(file_path)
-
-    fake_adapter.send = AsyncMock(side_effect=_send)
-    fake_adapter.send_document = AsyncMock(side_effect=_send_document)
-    fake_adapter.send_multiple_images = AsyncMock()
-    from gateway.platforms.base import BasePlatformAdapter
-    fake_adapter.extract_local_files = BasePlatformAdapter.extract_local_files
-
-    runner.adapters = {Platform.TELEGRAM: fake_adapter}
-
-    _orig_sleep = asyncio.sleep
-
-    async def _fast_sleep(_):
-        await _orig_sleep(0)
-
-    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
-        await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
-        )
-
-    # Only the real file was uploaded.
-    assert len(documents_uploaded) == 1
-    assert "real.pdf" in documents_uploaded[0]
+    with kb.connect() as conn:
+        control = kb.terminal_control_tick(conn)
+        assert len(control.remediations_created) == 1
+        assert control.remediations_created[0][0] == tid
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (tid,),
+        ).fetchone() is None

@@ -1118,9 +1118,14 @@ def test_enforce_max_runtime_integrates_with_dispatch(kanban_home, monkeypatch):
         # (already released). Confirm the loop doesn't re-report it.
         res = kb.dispatch_once(conn, spawn_fn=lambda t, ws: None)
         task = kb.get_task(conn, tid)
-        # After timeout, task is back in 'ready' and will be re-spawned
-        # by the same pass. That's the intended behaviour.
-        assert task.status in {"ready", "running"}
+        # The native terminal-control loop consumes the timeout in the same
+        # dispatch pass, parks the original, and creates exactly one bounded
+        # verifier continuation instead of blindly respawning the stopped
+        # task.
+        assert task.status == "blocked"
+        assert res.control_remediations_created
+        assert res.control_remediations_created[0][0] == tid
+        assert res.timed_out == []
     finally:
         conn.close()
 
@@ -2500,6 +2505,7 @@ def test_build_worker_context_role_history_bounded_to_5(kanban_home):
 # Battle-test findings (May 2026: stress/ suite exposed zombie + id collision)
 # -------------------------------------------------------------------------
 
+@pytest.mark.live_system_guard_bypass
 @pytest.mark.skipif("linux" not in __import__("sys").platform,
                     reason="zombie detection is Linux-specific")
 def test_pid_alive_detects_zombie(kanban_home):
@@ -4598,6 +4604,19 @@ def test_dispatch_once_integrates_stale_detection(kanban_home, monkeypatch):
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(
+        _kb,
+        "_terminate_reclaimed_worker",
+        lambda pid, claim_lock, **_kwargs: {
+            "prev_pid": pid,
+            "host_local": True,
+            "termination_attempted": False,
+            "terminated": True,
+            "sigkill": False,
+            "process_group": pid,
+            "tree_signal": True,
+        },
+    )
 
     with kb.connect() as conn:
         t = kb.create_task(conn, title="stale-dispatch", assignee="worker")
@@ -4621,7 +4640,12 @@ def test_dispatch_once_integrates_stale_detection(kanban_home, monkeypatch):
             stale_timeout_seconds=14400,
         )
         assert t in res.stale, "Stale task should appear in result.stale"
-        assert kb.get_task(conn, t).status == "ready"
+        # Terminal control consumes the raw stale stop in the same dispatch tick:
+        # the original is parked and exactly one bounded verifier continuation is
+        # created instead of immediately re-running the original worker.
+        assert kb.get_task(conn, t).status == "blocked"
+        assert len(res.control_remediations_created) == 1
+        assert res.control_remediations_created[0][0] == t
 
 
 def test_dispatch_once_stale_disabled_when_timeout_zero(kanban_home, monkeypatch):

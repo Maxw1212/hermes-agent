@@ -176,7 +176,15 @@ class GatewayKanbanWatchersMixin:
 
         # "status" covers dashboard drag-drop and `_set_status_direct()`
         # writes — surface those transitions to subscribers too.
-        TERMINAL_KINDS = ("completed", "blocked", "protocol_violation", "gave_up", "crashed", "timed_out", "reclaimed", "status", "archived", "unblocked")
+        # Raw worker stop events are claimed so they cannot wedge the cursor,
+        # but they are silent. The deterministic terminal-control loop emits
+        # exactly one user-facing decision: verified final completion or a
+        # genuine NEEDS_MAX boundary. Agent-remediable stops must not page Max.
+        TERMINAL_KINDS = (
+            "completed", "blocked", "protocol_violation", "gave_up", "crashed",
+            "timed_out", "reclaimed", "stale", "failed", "status", "archived",
+            "unblocked", "control_complete", "control_needs_max",
+        )
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -362,12 +370,7 @@ class GatewayKanbanWatchersMixin:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
-                        if kind == "completed":
-                            # Prefer the run's summary (the worker's
-                            # intentional human-facing handoff, carried
-                            # in the event payload), then fall back to
-                            # task.result for legacy rows written before
-                            # runs shipped.
+                        if kind == "control_complete":
                             handoff = ""
                             payload_summary = None
                             if ev.payload and ev.payload.get("summary"):
@@ -381,59 +384,21 @@ class GatewayKanbanWatchersMixin:
                                 r = lines[0][:160] if lines else task.result[:160]
                                 handoff = f"\n{r}"
                             msg = (
-                                f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
+                                f"✔ {board_tag}{tag}Kanban {sub['task_id']} verified complete"
                                 f" — {title}{handoff}"
                             )
-                        elif kind == "blocked":
-                            reason = ""
+                        elif kind == "control_needs_max":
+                            reason = "human decision required"
                             if ev.payload and ev.payload.get("reason"):
-                                reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked{reason}"
-                        elif kind == "protocol_violation":
+                                reason = str(ev.payload["reason"])[:240]
                             msg = (
-                                f"⚠️ {board_tag}{tag}Kanban {sub['task_id']} stopped: "
-                                "worker exited without complete/block; card blocked "
-                                "to prevent duplicate execution"
+                                f"⏸ {board_tag}{tag}Kanban {sub['task_id']} needs Max"
+                                f": {reason}"
                             )
-                        elif kind == "gave_up":
-                            err = ""
-                            if ev.payload and ev.payload.get("error"):
-                                err = f"\n{str(ev.payload['error'])[:200]}"
-                            msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
-                                f"after repeated spawn failures{err}"
-                            )
-                        elif kind == "crashed":
-                            msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} worker crashed "
-                                f"(pid gone); dispatcher will retry"
-                            )
-                        elif kind == "timed_out":
-                            limit = 0
-                            if ev.payload and ev.payload.get("limit_seconds"):
-                                limit = int(ev.payload["limit_seconds"])
-                            msg = (
-                                f"⏱ {board_tag}{tag}Kanban {sub['task_id']} timed out "
-                                f"(max_runtime={limit}s); will retry"
-                            )
-                        elif kind == "reclaimed":
-                            msg = (
-                                f"♻ {board_tag}{tag}Kanban {sub['task_id']} reclaimed "
-                                "a stale worker run; card returned to the queue"
-                            )
-                        elif kind == "status":
-                            new_status = ""
-                            if ev.payload and ev.payload.get("status"):
-                                new_status = str(ev.payload["status"])
-                            msg = f"🔄 {board_tag}{tag}Kanban {sub['task_id']} → {new_status}"
                         else:
-                            # archived / unblocked are claimed by TERMINAL_KINDS
-                            # (so the cursor advances past them and they can't
-                            # wedge a later completed/blocked event behind an
-                            # unclaimed row) but are intentionally SILENT: an
-                            # archive needs no user ping, and unblocked is an
-                            # internal transition. They are also excluded from
-                            # _WAKE_KINDS below, so they never wake the creator.
+                            # Raw stop/retry/status events are intentionally
+                            # silent. terminal_control_tick consumes them and
+                            # emits one exact final decision later.
                             continue
                         msg += f"\nTime: {_format_event_time(ev.created_at)}"
                         metadata: dict[str, Any] = {}
@@ -460,7 +425,7 @@ class GatewayKanbanWatchersMixin:
                             # ``send_document`` / ``send_image_file`` uploads
                             # them. Only fires on the ``completed`` event so
                             # we never spam attachments on retries.
-                            if kind == "completed":
+                            if kind == "control_complete":
                                 try:
                                     await self._deliver_kanban_artifacts(
                                         adapter=adapter,
@@ -530,8 +495,11 @@ class GatewayKanbanWatchersMixin:
                         # dispatcher respawns the task and it cycles into the
                         # same state. See the longer comment on TERMINAL_KINDS
                         # above for the failure mode this prevents.
-                        task_terminal = task and task.status in {"done", "archived"}
-                        _WAKE_KINDS = ("completed", "protocol_violation", "gave_up", "crashed", "timed_out", "blocked")
+                        task_terminal = bool(
+                            task and task.status in {"done", "archived"}
+                            and any(ev.kind == "control_complete" for ev in d["events"])
+                        )
+                        _WAKE_KINDS = ("control_complete", "control_needs_max")
                         _wake_kinds = {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
                         if _wake_kinds:
                             try:
@@ -540,11 +508,10 @@ class GatewayKanbanWatchersMixin:
                                     _title = (task.title if task else sub["task_id"])[:120]
                                     _assignee = task.assignee if task else ""
                                     _parts = []
-                                    if "completed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.completed"))
-                                    if "gave_up" in _wake_kinds: _parts.append(t("gateway.kanban.wake.gave_up"))
-                                    if "crashed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.crashed"))
-                                    if "timed_out" in _wake_kinds: _parts.append(t("gateway.kanban.wake.timed_out"))
-                                    if "blocked" in _wake_kinds: _parts.append(t("gateway.kanban.wake.blocked"))
+                                    if "control_complete" in _wake_kinds:
+                                        _parts.append(t("gateway.kanban.wake.completed"))
+                                    if "control_needs_max" in _wake_kinds:
+                                        _parts.append(t("gateway.kanban.wake.blocked"))
                                     _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
                                     _synth = t(
                                         "gateway.kanban.wake.message",
@@ -1302,13 +1269,21 @@ class GatewayKanbanWatchersMixin:
                 results = await asyncio.to_thread(_tick_once)
                 any_spawned = False
                 for slug, res in (results or []):
-                    if res is not None and getattr(res, "spawned", None):
-                        any_spawned = True
+                    if res is not None and (
+                        getattr(res, "spawned", None)
+                        or getattr(res, "control_completed", None)
+                        or getattr(res, "control_remediations_created", None)
+                        or getattr(res, "control_remediations_reused", None)
+                        or getattr(res, "control_needs_max", None)
+                    ):
+                        if getattr(res, "spawned", None):
+                            any_spawned = True
                         # Quiet by default — only log when something actually
                         # happened, so an idle gateway stays silent.
                         logger.info(
                             "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
-                            "crashed=%d timed_out=%d promoted=%d auto_blocked=%d",
+                            "crashed=%d timed_out=%d promoted=%d auto_blocked=%d "
+                            "verified=%d remediations=%d needs_max=%d",
                             slug,
                             len(res.spawned),
                             res.reclaimed,
@@ -1316,6 +1291,9 @@ class GatewayKanbanWatchersMixin:
                             len(res.timed_out) if hasattr(res.timed_out, "__len__") else 0,
                             res.promoted,
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
+                            len(res.control_completed),
+                            len(res.control_remediations_created) + len(res.control_remediations_reused),
+                            len(res.control_needs_max),
                         )
                 # Health telemetry (aggregate across boards)
                 ready_pending = await asyncio.to_thread(_ready_nonempty)

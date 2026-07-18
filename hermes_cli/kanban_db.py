@@ -6772,6 +6772,428 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+    control_completed: list[str] = field(default_factory=list)
+    control_remediations_created: list[tuple[str, str]] = field(default_factory=list)
+    control_remediations_reused: list[tuple[str, str]] = field(default_factory=list)
+    control_needs_max: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TerminalControlResult:
+    """Deterministic decisions made for stopped Kanban work in one tick."""
+
+    completed: list[str] = field(default_factory=list)
+    remediations_created: list[tuple[str, str]] = field(default_factory=list)
+    remediations_reused: list[tuple[str, str]] = field(default_factory=list)
+    needs_max: list[str] = field(default_factory=list)
+
+
+TERMINAL_CONTROL_MAX_RUNTIME_SECONDS = 3600
+_TERMINAL_CONTROL_KEY_PREFIX = "terminal-control:"
+_TERMINAL_CONTROL_SOURCE_KINDS = frozenset({
+    "completed", "blocked", "timed_out", "crashed", "gave_up",
+    "protocol_violation", "reclaimed", "stale", "failed", "cancelled",
+})
+_TERMINAL_CONTROL_NEEDS_MAX_RE = re.compile(
+    r"\b(approval|approve|credential|secret|api[\s_-]?key|password|token|"
+    r"permission|access(?:[\s_-]+denied)?|unauthori[sz]ed|forbidden|"
+    r"production|publish(?:ing)?|public[\s_-]+release|deploy(?:ment)?[\s_-]+approval|"
+    r"irreversible|destructive|delete[\s_-]+permanently|material[\s_-]+cost|"
+    r"billing|budget|paid|trade[\s_-]?off|new[\s_-]+scope|scope[\s_-]+change|"
+    r"ambiguous|unclear[\s_-]+acceptance|human[\s_-]+decision)\b",
+    re.IGNORECASE,
+)
+
+
+def _terminal_control_handled_event_ids(conn: sqlite3.Connection) -> set[int]:
+    handled: set[int] = set()
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE kind='control_classified' "
+        "ORDER BY id DESC LIMIT 2000"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+            handled.add(int(payload["source_event_id"]))
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+    return handled
+
+
+def _terminal_control_reason(task: Task, event: Event) -> str:
+    payload = event.payload or {}
+    for key in ("reason", "error", "message"):
+        if payload.get(key):
+            return str(payload[key])[:1000]
+    return str(task.last_failure_error or "")[:1000]
+
+
+def _terminal_control_requires_max(task: Task, event: Event) -> bool:
+    # Classify the stop boundary, not arbitrary acceptance prose. A body may say
+    # "do not deploy to production" and must not therefore turn a code-review
+    # stop into NEEDS_MAX. The title is included for explicit action cards such
+    # as "Publish release" where a terse blocker may only say "waiting".
+    return bool(_TERMINAL_CONTROL_NEEDS_MAX_RE.search(
+        " ".join(filter(None, [task.title, _terminal_control_reason(task, event)]))
+    ))
+
+
+def _terminal_control_completion_verified(
+    conn: sqlite3.Connection, task_id: str,
+) -> tuple[bool, str, Optional[dict]]:
+    """Verify a continuation handoff and every artifact it explicitly names."""
+    row = conn.execute(
+        "SELECT summary, metadata FROM task_runs WHERE task_id=? "
+        "AND outcome='completed' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    task = get_task(conn, task_id)
+    if row is None:
+        return False, "completed run evidence is missing", None
+    summary = str(row["summary"] or (task.result if task else "") or "").strip()
+    if not summary:
+        return False, "completion summary is missing", None
+    metadata: Optional[dict]
+    try:
+        parsed = json.loads(row["metadata"] or "{}")
+        metadata = parsed if isinstance(parsed, dict) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        metadata = None
+    artifacts = metadata.get("artifacts") if metadata else None
+    if isinstance(artifacts, (list, tuple)):
+        attachment_rows = conn.execute(
+            "SELECT filename, stored_path FROM task_attachments WHERE task_id=?",
+            (task_id,),
+        ).fetchall()
+        attached_paths = {str(r["stored_path"]) for r in attachment_rows}
+        attached_names = {
+            str(r["filename"]) for r in attachment_rows
+            if Path(str(r["stored_path"])).is_file()
+        }
+        missing = []
+        for value in artifacts:
+            path = str(value).strip() if isinstance(value, str) else ""
+            persisted = bool(
+                path and (
+                    path in attached_paths
+                    or Path(path).is_file()
+                    or Path(path).name in attached_names
+                )
+            )
+            if not persisted:
+                missing.append(path or "<invalid>")
+        if missing:
+            return False, f"declared artifact evidence is missing: {', '.join(missing[:3])}", metadata
+    return True, summary, metadata
+
+
+def _terminal_control_original_id(task: Task) -> Optional[str]:
+    key = task.idempotency_key or ""
+    if not key.startswith(_TERMINAL_CONTROL_KEY_PREFIX):
+        return None
+    original = key[len(_TERMINAL_CONTROL_KEY_PREFIX):].strip()
+    return original or None
+
+
+def _terminal_control_mark_classified(
+    conn: sqlite3.Connection,
+    task_id: str,
+    event: Event,
+    classification: str,
+    **extra: Any,
+) -> None:
+    payload: dict[str, Any] = {
+        "source_event_id": event.id,
+        "source_kind": event.kind,
+        "classification": classification,
+    }
+    payload.update(extra)
+    _append_event(conn, task_id, "control_classified", payload, run_id=event.run_id)
+
+
+def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
+    """Classify stopped work and take the deterministic next action.
+
+    COMPLETE closes the original card only from verified continuation evidence.
+    AGENT_REMEDIABLE creates or reuses one bounded continuation that inherits the
+    preserved workspace and resource claims. NEEDS_MAX is reserved for explicit
+    authorization/access/risk/cost/scope/acceptance boundaries.
+    """
+    result = TerminalControlResult()
+    handled = _terminal_control_handled_event_ids(conn)
+    placeholders = ",".join("?" for _ in _TERMINAL_CONTROL_SOURCE_KINDS)
+    source_kinds = tuple(sorted(_TERMINAL_CONTROL_SOURCE_KINDS))
+    rows = conn.execute(
+        "SELECT e.* FROM task_events e JOIN ("
+        "SELECT task_id, MAX(id) AS max_id FROM task_events WHERE kind IN ("
+        + placeholders
+        + ") GROUP BY task_id"
+        ") latest ON latest.max_id=e.id ORDER BY e.id ASC LIMIT 2000",
+        source_kinds,
+    ).fetchall()
+    for row in rows:
+        try:
+            event_payload = json.loads(row["payload"]) if row["payload"] else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            event_payload = None
+        event = Event(
+            id=int(row["id"]), task_id=row["task_id"], kind=row["kind"],
+            payload=event_payload,
+            created_at=int(row["created_at"]),
+            run_id=(int(row["run_id"]) if row["run_id"] is not None else None),
+        )
+        if event.id in handled:
+            continue
+        task = get_task(conn, event.task_id)
+        if task is None or task.status == "archived":
+            continue
+
+        # A stop event belongs to exactly one run.  If another attempt has
+        # already claimed the card, this event is stale and must never block,
+        # complete, or otherwise mutate that newer run.  The dispatcher normally
+        # calls terminal control before spawning, but dashboard/manual dispatch
+        # and multiple processes can race that ordering; keep the invariant in
+        # the database control path rather than relying on scheduler timing.
+        if (
+            event.run_id is not None
+            and task.current_run_id is not None
+            and int(task.current_run_id) != int(event.run_id)
+        ):
+            with write_txn(conn):
+                _terminal_control_mark_classified(
+                    conn,
+                    task.id,
+                    event,
+                    "STALE_EVENT",
+                    active_run_id=int(task.current_run_id),
+                    action="ignored_newer_run_active",
+                )
+            continue
+
+        original_id = _terminal_control_original_id(task)
+        if original_id:
+            original = get_task(conn, original_id)
+            if original is None or original.status in {"done", "archived"}:
+                with write_txn(conn):
+                    _terminal_control_mark_classified(
+                        conn, task.id, event, "COMPLETE", action="original_already_terminal",
+                    )
+                continue
+            if event.kind == "completed" and task.status == "done":
+                verified, summary, metadata = _terminal_control_completion_verified(conn, task.id)
+                if verified:
+                    closed = complete_task(
+                        conn,
+                        original_id,
+                        summary=f"Verified by bounded continuation {task.id}: {summary}",
+                        metadata={
+                            "terminal_control": {
+                                "continuation_task_id": task.id,
+                                "source_event_id": event.id,
+                                "verification": "pass",
+                            },
+                            "continuation_metadata": metadata or {},
+                        },
+                    )
+                    with write_txn(conn):
+                        _terminal_control_mark_classified(
+                            conn, task.id, event, "COMPLETE",
+                            original_task_id=original_id,
+                        )
+                        if closed:
+                            _append_event(
+                                conn, original_id, "control_complete",
+                                {
+                                    "continuation_task_id": task.id,
+                                    "source_event_id": event.id,
+                                    "summary": summary[:400],
+                                    "artifacts": (event.payload or {}).get("artifacts"),
+                                },
+                            )
+                    if closed:
+                        result.completed.append(original_id)
+                    continue
+                reason = f"ambiguous acceptance: {summary}"
+            elif event.kind in {"crashed", "timed_out", "reclaimed", "stale"} and task.status == "ready":
+                # The same bounded continuation retains its normal one-retry
+                # lifecycle. Do not create a continuation of a continuation.
+                with write_txn(conn):
+                    _terminal_control_mark_classified(
+                        conn, task.id, event, "AGENT_REMEDIABLE",
+                        action="reuse_bounded_continuation",
+                        original_task_id=original_id,
+                    )
+                continue
+            else:
+                reason = (
+                    "ambiguous acceptance: bounded remediation could not produce "
+                    "verified completion evidence"
+                )
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', claim_lock=NULL, "
+                    "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
+                    (original_id,),
+                )
+                _terminal_control_mark_classified(
+                    conn, task.id, event, "NEEDS_MAX",
+                    original_task_id=original_id, reason=reason,
+                )
+                _append_event(
+                    conn, original_id, "control_needs_max",
+                    {
+                        "continuation_task_id": task.id,
+                        "source_event_id": event.id,
+                        "reason": reason,
+                    },
+                )
+            result.needs_max.append(original_id)
+            continue
+
+        if event.kind == "completed" and task.status == "done":
+            verified, verified_summary, _verified_metadata = (
+                _terminal_control_completion_verified(conn, task.id)
+            )
+            if verified:
+                with write_txn(conn):
+                    _terminal_control_mark_classified(conn, task.id, event, "COMPLETE")
+                    _append_event(
+                        conn, task.id, "control_complete",
+                        {
+                            "source_event_id": event.id,
+                            "summary": verified_summary[:400],
+                            "artifacts": (event.payload or {}).get("artifacts"),
+                        },
+                        run_id=event.run_id,
+                    )
+                result.completed.append(task.id)
+                continue
+            # A worker's `complete` call is a claim, not verification. Reopen
+            # the card when its summary/artifact evidence cannot be proven and
+            # route it through the same single bounded continuation path.
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', completed_at=NULL, "
+                    "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL "
+                    "WHERE id=? AND status='done'",
+                    (task.id,),
+                )
+            task = get_task(conn, task.id) or task
+
+        if _terminal_control_requires_max(task, event):
+            reason = _terminal_control_reason(task, event) or "human authorization or decision required"
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', claim_lock=NULL, "
+                    "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
+                    (task.id,),
+                )
+                _terminal_control_mark_classified(
+                    conn, task.id, event, "NEEDS_MAX", reason=reason,
+                )
+                _append_event(
+                    conn, task.id, "control_needs_max",
+                    {"source_event_id": event.id, "reason": reason},
+                    run_id=event.run_id,
+                )
+            result.needs_max.append(task.id)
+            continue
+
+        key = f"{_TERMINAL_CONTROL_KEY_PREFIX}{task.id}"
+        existing = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key=? AND status!='archived' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        created = existing is None
+        if existing:
+            continuation_id = str(existing["id"])
+        else:
+            resources = [
+                {"resource": item["resource"], "mode": item["mode"]}
+                for item in list_task_resources(conn, task.id)
+            ]
+            prior_runs = conn.execute(
+                "SELECT id, outcome, error, summary, metadata FROM task_runs "
+                "WHERE task_id=? ORDER BY id DESC LIMIT 3",
+                (task.id,),
+            ).fetchall()
+            evidence = [
+                {
+                    "run_id": int(run["id"]),
+                    "outcome": run["outcome"],
+                    "error": run["error"],
+                    "summary": run["summary"],
+                    "metadata": run["metadata"],
+                }
+                for run in prior_runs
+            ]
+            body = (
+                f"Bounded deterministic continuation for {task.id}.\n\n"
+                "Do not repeat completed external writes. Inspect the preserved workspace and "
+                "prior run evidence first. Verify existing artifacts/results, finish only missing "
+                "agent-remediable work, run acceptance checks, then call kanban_complete with a "
+                "concrete summary and structured metadata. Call kanban_block only for new scope, "
+                "protected production/publishing approval, credentials/access, irreversible risk, "
+                "material cost/tradeoffs, or genuinely ambiguous acceptance.\n\n"
+                f"Original title: {task.title}\nOriginal body:\n{task.body or ''}\n\n"
+                f"Stopped event: {event.kind} #{event.id}\n"
+                f"Stopped reason: {_terminal_control_reason(task, event)}\n"
+                f"Prior run evidence: {json.dumps(evidence, ensure_ascii=False)}"
+            )
+            continuation_id = create_task(
+                conn,
+                title=f"Verify and finish: {task.title}"[:240],
+                body=body,
+                assignee=task.assignee,
+                created_by="terminal-control",
+                workspace_kind=task.workspace_kind,
+                workspace_path=task.workspace_path,
+                branch_name=task.branch_name,
+                tenant=task.tenant,
+                priority=max(int(task.priority), 100),
+                idempotency_key=key,
+                max_runtime_seconds=TERMINAL_CONTROL_MAX_RUNTIME_SECONDS,
+                skills=task.skills,
+                max_retries=1,
+                goal_mode=True,
+                goal_max_turns=min(int(task.goal_max_turns or 8), 8),
+                session_id=task.session_id,
+                board=get_current_board(),
+                resources=resources,
+            )
+        with write_txn(conn):
+            conn.execute(
+                "INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES (?, ?)",
+                (continuation_id, task.id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status='blocked', claim_lock=NULL, claim_expires=NULL, "
+                "worker_pid=NULL WHERE id=? AND status!='done'",
+                (task.id,),
+            )
+            _terminal_control_mark_classified(
+                conn, task.id, event, "AGENT_REMEDIABLE",
+                continuation_task_id=continuation_id,
+                action="created" if created else "reused",
+            )
+            _append_event(
+                conn, task.id,
+                "remediation_created" if created else "remediation_reused",
+                {
+                    "continuation_task_id": continuation_id,
+                    "source_event_id": event.id,
+                    "bounded_runtime_seconds": TERMINAL_CONTROL_MAX_RUNTIME_SECONDS,
+                    "max_retries": 1,
+                },
+                run_id=event.run_id,
+            )
+        pair = (task.id, continuation_id)
+        if created:
+            result.remediations_created.append(pair)
+        else:
+            result.remediations_reused.append(pair)
+    return result
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -6957,7 +7379,16 @@ def _terminate_reclaimed_worker(
     *,
     signal_fn=None,
 ) -> dict[str, Any]:
-    """Best-effort host-local worker termination for reclaim paths."""
+    """Best-effort host-local worker *tree* termination for reclaim paths.
+
+    Dispatcher workers are launched with ``start_new_session=True``.  On POSIX
+    the worker PID is therefore also its process-group/session leader; signalling
+    only that PID can orphan builds, SSH clients, browser drivers, and other
+    descendants which continue mutating the workspace after the card is stopped.
+    Production therefore signals the worker process group.  The explicit
+    ``signal_fn`` test hook retains the historical single-PID contract so unit
+    tests never signal their own process group.
+    """
     import signal
 
     info: dict[str, Any] = {
@@ -6966,6 +7397,8 @@ def _terminate_reclaimed_worker(
         "termination_attempted": False,
         "terminated": False,
         "sigkill": False,
+        "process_group": None,
+        "tree_signal": False,
     }
     if not pid or pid <= 0 or not claim_lock:
         return info
@@ -6975,19 +7408,38 @@ def _terminate_reclaimed_worker(
         return info
     info["host_local"] = True
 
-    kill = signal_fn if signal_fn is not None else (
+    direct_kill = signal_fn if signal_fn is not None else (
         os.kill if hasattr(os, "kill") else None
     )
-    if kill is None:
+    if direct_kill is None:
         return info
+
+    target_pid = int(pid)
+    group_id: Optional[int] = None
+    if signal_fn is None and os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            candidate = int(os.getpgid(target_pid))
+            # The dispatcher starts every worker in a new session, so pgid must
+            # equal the recorded worker pid.  Refuse a surprising shared group:
+            # killing it could terminate the gateway/dispatcher itself.
+            if candidate == target_pid:
+                group_id = candidate
+                info["process_group"] = candidate
+                info["tree_signal"] = True
+        except (ProcessLookupError, PermissionError, OSError):
+            group_id = None
+
+    def _signal(sig: int) -> None:
+        if group_id is not None:
+            os.killpg(group_id, sig)
+        else:
+            direct_kill(target_pid, sig)
 
     info["termination_attempted"] = True
     try:
-        kill(int(pid), signal.SIGTERM)
+        _signal(signal.SIGTERM)
     except ProcessLookupError:
-        # Process is already gone — that's a successful termination, not a
-        # survival. Leaving terminated=False here would make the reclaim guard
-        # misread a dead worker as still-alive and defer forever.
+        # Process/group is already gone — successful termination, not survival.
         info["terminated"] = True
         return info
     except OSError:
@@ -7004,9 +7456,12 @@ def _terminate_reclaimed_worker(
             # signal.SIGKILL doesn't exist on Windows; fall back to SIGTERM
             # (which maps to TerminateProcess via the stdlib shim).
             _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-            kill(int(pid), _sigkill)
+            _signal(_sigkill)
             info["sigkill"] = True
-        except (ProcessLookupError, OSError):
+        except ProcessLookupError:
+            info["terminated"] = True
+            return info
+        except OSError:
             return info
 
     info["terminated"] = not _pid_alive(pid)
@@ -7256,6 +7711,53 @@ def enforce_max_runtime(
 # to match the original spec (">4h started + no commits in 1h").
 _STALE_HEARTBEAT_GAP_SECONDS = 3600
 
+# A heartbeat proves that a process can still write SQLite; it does not prove
+# that useful work is advancing.  Bound the filesystem probe so a very large
+# repository cannot turn a dispatcher tick into an unbounded crawl.
+_MATERIAL_PROGRESS_FILE_LIMIT = 1000
+_MATERIAL_PROGRESS_EXCLUDED_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "dist", "build",
+})
+
+
+def _workspace_material_progress_at(task: Optional[Task]) -> Optional[int]:
+    """Return the newest bounded workspace mtime that can evidence progress.
+
+    Dispatcher heartbeats are deliberately excluded: a wedged worker can emit
+    them forever.  Source/artifact writes are a deterministic, backend-neutral
+    signal available for scratch, dir, and worktree tasks.  The walk never
+    follows symlinks and stops after a fixed number of files.
+    """
+    if task is None or not task.workspace_path:
+        return None
+    root = Path(task.workspace_path).expanduser()
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    newest: Optional[int] = None
+    seen = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [
+                name for name in dirnames
+                if name not in _MATERIAL_PROGRESS_EXCLUDED_DIRS
+            ]
+            for filename in filenames:
+                if seen >= _MATERIAL_PROGRESS_FILE_LIMIT:
+                    return newest
+                seen += 1
+                try:
+                    stamp = int((Path(dirpath) / filename).stat().st_mtime)
+                except OSError:
+                    continue
+                newest = stamp if newest is None else max(newest, stamp)
+    except OSError:
+        return newest
+    return newest
+
 
 def detect_stale_running(
     conn: sqlite3.Connection,
@@ -7312,8 +7814,32 @@ def detect_stale_running(
 
         last_hb = row["last_heartbeat_at"]
         hb_age = (now - int(last_hb)) if last_hb is not None else None
-        if hb_age is not None and hb_age < _STALE_HEARTBEAT_GAP_SECONDS:
-            continue  # recent heartbeat → still alive
+
+        # Liveness is not progress.  A worker that is trapped in an equivalent
+        # error loop can keep last_heartbeat_at fresh forever.  Prefer concrete
+        # workspace writes and durable material events; only those defer stale
+        # reclamation once the run has crossed the configured age threshold.
+        task = get_task(conn, row["id"])
+        workspace_progress = _workspace_material_progress_at(task)
+        event_row = conn.execute(
+            "SELECT MAX(created_at) AS ts FROM task_events "
+            "WHERE task_id=? AND kind IN ("
+            "'commented','attachment_added','checkpoint','progress','workspace_set'"
+            ")",
+            (row["id"],),
+        ).fetchone()
+        event_progress = int(event_row["ts"]) if event_row and event_row["ts"] else None
+        progress_candidates = [
+            stamp for stamp in (workspace_progress, event_progress)
+            if stamp is not None
+        ]
+        material_progress_at = max(progress_candidates) if progress_candidates else None
+        progress_age = (
+            now - int(material_progress_at)
+            if material_progress_at is not None else None
+        )
+        if progress_age is not None and progress_age < _STALE_HEARTBEAT_GAP_SECONDS:
+            continue
 
         pid = row["worker_pid"]
         tid = row["id"]
@@ -7352,6 +7878,13 @@ def detect_stale_running(
                 ),
                 "heartbeat_age_seconds": (
                     int(hb_age) if hb_age is not None else None
+                ),
+                "material_progress_at": material_progress_at,
+                "material_progress_age_seconds": progress_age,
+                "heartbeat_fresh_without_material_progress": bool(
+                    hb_age is not None
+                    and hb_age < _STALE_HEARTBEAT_GAP_SECONDS
+                    and (progress_age is None or progress_age >= _STALE_HEARTBEAT_GAP_SECONDS)
                 ),
                 "timeout_seconds": stale_timeout_seconds,
                 "pid": int(pid) if pid else None,
@@ -8301,6 +8834,12 @@ def _dispatch_once_locked(
     if _crash_rate_limited:
         result.rate_limited.extend(_crash_rate_limited)
     result.timed_out = enforce_max_runtime(conn)
+    if not dry_run:
+        control = terminal_control_tick(conn)
+        result.control_completed.extend(control.completed)
+        result.control_remediations_created.extend(control.remediations_created)
+        result.control_remediations_reused.extend(control.remediations_reused)
+        result.control_needs_max.extend(control.needs_max)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
     # Count tasks already running so max_spawn enforces concurrency rather
@@ -9923,19 +10462,22 @@ def claim_unseen_events_for_sub(
         if not events:
             return old_cursor, old_cursor, []
 
-        # Claim at most one user-visible delivery group. This prevents a send
-        # failure on event N from rewinding and duplicating already-delivered
-        # events 1..N-1. The only multi-event group is the atomic
-        # protocol_violation+gave_up pair, which intentionally produces one
-        # coalesced Telegram message.
-        claimed_events = events[:1]
-        if (
-            claimed_events[0].kind == "protocol_violation"
-            and len(events) > 1
-            and events[1].kind == "gave_up"
-            and events[1].run_id == claimed_events[0].run_id
-        ):
-            claimed_events.append(events[1])
+        # Claim through at most one user-visible control decision. Raw
+        # stop/retry events before it are cursor-only: the notifier consumes
+        # them silently so a completed/blocked/crashed row cannot delay the
+        # deterministic control_complete/control_needs_max event by another
+        # polling interval. On send failure the whole range rewinds atomically.
+        visible_index = next(
+            (
+                index for index, event in enumerate(events)
+                if event.kind in {"control_complete", "control_needs_max"}
+            ),
+            None,
+        )
+        if visible_index is None:
+            claimed_events = events
+        else:
+            claimed_events = events[:visible_index + 1]
         new_cursor = claimed_events[-1].id
         conn.execute(
             "UPDATE kanban_notify_subs SET last_event_id = ? "

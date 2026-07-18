@@ -868,9 +868,19 @@ hermes kanban create "monthly report" \
 
 Workers receive `$HERMES_TENANT` and namespace their memory writes by prefix. The board, the dispatcher, and the profile definitions are all shared; only the data is scoped.
 
+## Native terminal control loop
+
+Every dispatcher tick first consumes newly stopped attempts (`completed`, `blocked`, `crashed`, `timed_out`, `reclaimed`, `gave_up`, and protocol failures) and records one deterministic classification:
+
+- **COMPLETE** — the run has a non-empty handoff and every declared artifact still exists (directly or as a persisted task attachment). The kernel emits `control_complete`.
+- **AGENT_REMEDIABLE** — code/test failures, review-required stops, stale no-progress runs, and other fixable outcomes. The kernel parks the original and creates or reuses exactly one task with idempotency key `terminal-control:<original-id>`. That bounded continuation inherits the original assignee, workspace, project/tenant context, and resource claims. It is linked as the original's verifier dependency, so it must acquire the same leases before dispatch. A successful continuation closes the original; an inconclusive bounded continuation becomes `NEEDS_MAX` rather than spawning nested retries.
+- **NEEDS_MAX** — credentials/access, protected production or publishing, irreversible/destructive actions, cost/budget, scope changes, or genuinely ambiguous decisions. The kernel emits `control_needs_max` and waits for a human.
+
+A heartbeat is only liveness. Once a run exceeds the stale timeout, repeated heartbeats cannot keep it alive forever without material workspace or task-event progress. The dispatcher records all classifications and remediation transitions in `task_events`, exposes counts in `hermes kanban dispatch --json`, and logs the same counters from the gateway dispatcher.
+
 ## Gateway notifications
 
-When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. The gateway's background notifier polls `task_events` every few seconds and delivers one message per terminal event (`completed`, `blocked`, `gave_up`, `crashed`, `timed_out`) to that chat. Completed tasks also send the first line of the worker's `--result` so you see the outcome without having to `/kanban show`.
+When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. Raw stop/retry events are consumed silently. The background notifier delivers exactly one final control decision in the original chat/thread: `control_complete` after verified completion, or `control_needs_max` when human action is required. Agent-remediable retries do not generate intermediate failure spam.
 
 You can manage subscriptions explicitly from the CLI — useful when a script / cron job wants to notify a chat it didn't originate from:
 
@@ -949,7 +959,11 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `created` | `{assignee, status, parents, tenant}` | Task inserted. `run_id` is `NULL`. |
 | `promoted` | — | `todo → ready` because all parents hit `done`. `run_id` is `NULL`. |
 | `claimed` | `{lock, expires, run_id}` | Dispatcher atomically claimed a `ready` task for spawn. |
-| `completed` | `{result_len, summary?}` | Worker wrote `--result` / `--summary` and task hit `done`. `summary` is the first-line handoff (400-char cap); full version lives on the run row. If `complete_task` is called on a never-claimed task with handoff fields, a zero-duration run is synthesized so `run_id` still points at something. |
+| `completed` | `{result_len, summary?}` | Worker wrote `--result` / `--summary` and task hit `done`. This is a worker claim, not the user-facing final decision; the terminal control loop verifies its handoff/artifacts before emitting `control_complete`. |
+| `control_classified` | `{source_event_id, classification}` | The native terminal loop durably classified one stop event as `COMPLETE`, `AGENT_REMEDIABLE`, or `NEEDS_MAX`. |
+| `control_remediation_created` / `control_remediation_reused` | `{source_event_id, continuation_task_id}` | The loop created or reused the original task's single idempotent bounded continuation. |
+| `control_complete` | `{source_event_id, summary, continuation_task_id?}` | Verification succeeded. This is the exactly-once completion notification boundary. |
+| `control_needs_max` | `{source_event_id, reason, continuation_task_id?}` | A restricted human-only boundary was reached, or the bounded verifier could not produce conclusive evidence. This is the exactly-once human-action notification boundary. |
 | `blocked` | `{reason, kind, recurrences}` | Worker or human flipped the task to `blocked`. `kind` is the typed block reason (`needs_input`, `capability`, `transient`, or `null` for a generic block); `recurrences` is the unblock-loop counter. Synthesizes a zero-duration run when called on a never-claimed task with `--reason`. |
 | `dependency_wait` | `{reason, kind}` | Worker blocked with `kind=dependency` — the task is only waiting on another task, so it routes to `todo` (parent-gated, auto-promoted) instead of `blocked`. No human needed. |
 | `block_loop_detected` | `{reason, kind, recurrences, limit}` | A task was unblocked and re-blocked for the same reason `BLOCK_RECURRENCE_LIMIT` times (default 2). Instead of landing in `blocked` again — where a cron would keep unblocking it — it routes to `triage` for a human decision, breaking the unblock↔re-block loop. |

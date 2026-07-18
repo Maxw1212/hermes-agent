@@ -49,6 +49,12 @@ def _create_completed_subscription(summary="done once"):
         tid = kb.create_task(conn, title="notify once", assignee="worker")
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
         kb.complete_task(conn, tid, summary=summary)
+        control = kb.terminal_control_tick(conn)
+        assert control.completed == [tid]
+        assert conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (tid,),
+        ).fetchone()
         return tid
     finally:
         conn.close()
@@ -62,7 +68,7 @@ def _unseen_terminal_events(tid):
             task_id=tid,
             platform="telegram",
             chat_id="chat-1",
-            kinds=["completed", "blocked", "gave_up", "crashed", "timed_out"],
+            kinds=["control_complete", "control_needs_max"],
         )
         return events
     finally:
@@ -118,7 +124,7 @@ def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypa
 
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 
-    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["completed"]
+    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["control_complete"]
 
 
 def test_kanban_db_path_is_test_isolated_from_real_home():
@@ -137,8 +143,8 @@ def test_kanban_db_path_is_test_isolated_from_real_home():
     assert kb.kanban_db_path().resolve() != production_db.resolve()
 
 
-def test_protocol_violation_delivers_once_to_telegram_topic(tmp_path, monkeypatch):
-    """Protocol violation + breaker event coalesce and cursor-dedupe."""
+def test_protocol_violation_is_silent_until_one_needs_max_decision(tmp_path, monkeypatch):
+    """Raw closure failures are silent; the final control decision dedupes."""
     db_path = tmp_path / "protocol-notify.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
@@ -155,6 +161,10 @@ def test_protocol_violation_delivers_once_to_telegram_topic(tmp_path, monkeypatc
         )
         kb._append_event(conn, tid, kind="protocol_violation")
         kb._append_event(conn, tid, kind="gave_up")
+        kb._append_event(
+            conn, tid, kind="control_needs_max",
+            payload={"reason": "ambiguous acceptance after bounded remediation"},
+        )
     finally:
         conn.close()
 
@@ -164,7 +174,7 @@ def test_protocol_violation_delivers_once_to_telegram_topic(tmp_path, monkeypatc
 
     assert len(adapter.sent) == 1
     assert tid in adapter.sent[0]["text"]
-    assert "duplicate execution" in adapter.sent[0]["text"]
+    assert "needs Max" in adapter.sent[0]["text"]
     assert adapter.sent[0]["chat_id"] == "-100-test"
     assert adapter.sent[0]["metadata"] == {"thread_id": "1102"}
 
@@ -202,21 +212,11 @@ def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):
     # disconnect path) and the claim was rewound — the unseen-events query
     # still returns the event for retry on the next tick.
     assert adapter.attempts >= 1, "send should have been attempted at least once"
-    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["completed"]
+    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["control_complete"]
 
 
-def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
-    """A retry cycle (crashed → reclaimed → crashed) notifies the user twice.
-
-    Before #21398 the notifier auto-unsubscribed on any terminal event kind
-    (gave_up / crashed / timed_out), so the second crash in a respawn cycle
-    silently dropped — the subscription was already gone. This test pins the
-    new contract: subscription survives non-final terminal events; the
-    cursor handles dedup.
-
-    Two crashes ten seconds apart on the same task — both should land on
-    the adapter.
-    """
+def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_path, monkeypatch):
+    """Crash/reclaim churn is silent; only a final control decision is sent."""
     db_path = tmp_path / "redeliver-cycle.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
@@ -225,7 +225,8 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
     try:
         tid = kb.create_task(conn, title="cycle test", assignee="worker")
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
-        # First crash — fired by the dispatcher when the worker PID dies.
+        kb._append_event(conn, tid, kind="crashed")
+        kb._append_event(conn, tid, kind="reclaimed")
         kb._append_event(conn, tid, kind="crashed")
     finally:
         conn.close()
@@ -233,38 +234,24 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert adapter.sent == []
 
-    # First crash delivered.
-    assert len(adapter.sent) == 1
-    assert "crashed" in adapter.sent[0]["text"].lower()
-
-    # Subscription survives — the cursor advanced past event #1, but the
-    # row is still there.
     conn = kb.connect()
     try:
-        subs = kb.list_notify_subs(conn, tid)
-        assert len(subs) == 1, (
-            "Subscription must survive a crashed event so a respawn-cycle "
-            "second crash also notifies the user (issue #21398)."
+        assert len(kb.list_notify_subs(conn, tid)) == 1
+        kb._append_event(
+            conn, tid, kind="control_needs_max",
+            payload={"reason": "human decision required"},
         )
-
-        # Second crash — same task, same dispatcher (or a respawn). Append
-        # another event to simulate the dispatcher firing crashed a second
-        # time during retry.
-        kb._append_event(conn, tid, kind="crashed")
     finally:
         conn.close()
 
-    # New tick: the second event has a fresh id past the cursor advance,
-    # so it gets claimed and delivered.
     runner = _make_runner(adapter)
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
-    assert len(adapter.sent) == 2, (
-        f"Second crashed event should also notify; got {len(adapter.sent)} "
-        f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
-    )
-    assert "crashed" in adapter.sent[1]["text"].lower()
+    assert len(adapter.sent) == 1
+    assert "needs Max" in adapter.sent[0]["text"]
 
 
 def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypatch):
@@ -293,6 +280,7 @@ def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypat
             notifier_profile="beta",
         )
         kb.complete_task(conn, tid, summary="done")
+        kb.terminal_control_tick(conn)
     finally:
         conn.close()
 
@@ -323,7 +311,7 @@ def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypat
     )
     # The claim is rewound (adapter resolved to None → treated as disconnected),
     # so the event is still unseen and will deliver once beta's adapter connects.
-    assert [ev.kind for ev in _unseen_terminal_events_for(tid, "chat-beta")] == ["completed"]
+    assert [ev.kind for ev in _unseen_terminal_events_for(tid, "chat-beta")] == ["control_complete"]
 
 
 def _unseen_terminal_events_for(tid, chat_id):
@@ -334,7 +322,7 @@ def _unseen_terminal_events_for(tid, chat_id):
             task_id=tid,
             platform="telegram",
             chat_id=chat_id,
-            kinds=["completed", "blocked", "gave_up", "crashed", "timed_out"],
+            kinds=["control_complete", "control_needs_max"],
         )
         return events
     finally:

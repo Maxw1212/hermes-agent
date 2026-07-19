@@ -327,6 +327,23 @@ def register_task(
             if ack_state == "delivered" and value["delivery"].get("owner_task_id") != task_id:
                 raise ClosureManifestError("cannot transfer delivery ownership after acknowledgement")
             value["delivery"]["owner_task_id"] = task_id
+            # The explicit gateway context that commissions the terminal owner
+            # supersedes an older parent topic. Keep the manifest and task row
+            # on one exact route instead of retaining a stale graph destination.
+            owner_destination = dict(destination or {})
+            if (
+                str(owner_destination.get("platform") or "").strip()
+                and str(owner_destination.get("chat_id") or "").strip()
+            ):
+                value["destination"] = {
+                    "platform": str(owner_destination.get("platform") or "").strip().lower(),
+                    "chat_id": str(owner_destination.get("chat_id") or "").strip(),
+                    "thread_id": str(owner_destination.get("thread_id") or "").strip(),
+                    "user_id": str(owner_destination.get("user_id") or "").strip(),
+                    "notifier_profile": str(
+                        owner_destination.get("notifier_profile") or ""
+                    ).strip(),
+                }
         value["expected_artifacts"] = list(
             dict.fromkeys(value.get("expected_artifacts", []) + _clean_paths(expected_artifacts))
         )[:128]
@@ -377,6 +394,12 @@ def record_task_result(
             artifacts=_clean_paths(artifacts),
             artifact_links=_clean_links((metadata or {}).get("artifact_links") if isinstance(metadata, dict) else None),
             outcome=str((metadata or {}).get("outcome") or "").strip().upper() or None,
+            action_required=str(
+                (metadata or {}).get("action_required") or ""
+            ).strip()[:2000] or None,
+            decision=str(
+                (metadata or {}).get("acceptance_decision") or ""
+            ).strip().upper()[:200] or None,
             reported_at=_now(),
         )
         return bool(_write_manifest(value))
@@ -440,7 +463,11 @@ def _delivery_source(value: dict[str, Any], *, board_unhealthy: bool) -> Optiona
     tasks = value.get("tasks") or {}
     owner_id = str(value["delivery"]["owner_task_id"])
     owner = tasks.get(owner_id)
-    if isinstance(owner, dict) and owner.get("state") == "verified":
+    if (
+        isinstance(owner, dict)
+        and owner.get("state") == "verified"
+        and (board_unhealthy or owner.get("event_id") is not None)
+    ):
         return owner_id, owner
     if not board_unhealthy:
         return None
@@ -502,12 +529,18 @@ def claim_delivery_for_task(
         _write_manifest(value)
         return {
             "graph_id": graph_id,
+            "board": str(value.get("board") or "default"),
             "task_id": owner_id,
             "source_task_id": source_id,
             "claim_token": token,
             "destination": dict(value["destination"]),
             "mode": value["delivery"]["mode"],
             "summary": str(source_task.get("summary") or ""),
+            "outcome": str(source_task.get("outcome") or "").strip().upper(),
+            "action_required": str(
+                source_task.get("action_required") or ""
+            ).strip(),
+            "decision": str(source_task.get("decision") or "").strip().upper(),
             "artifacts": list(source_task.get("artifacts") or value.get("expected_artifacts") or []),
             "artifact_links": list(source_task.get("artifact_links") or []),
             "event_id": source_task.get("event_id"),
@@ -568,6 +601,67 @@ def acknowledge_delivery(
         return True
 
 
+def pending_board_acknowledgements() -> list[dict[str, Any]]:
+    """Return platform-confirmed sends not yet mirrored to the board log."""
+    pending: list[dict[str, Any]] = []
+    for value in list_manifests():
+        ack = value["delivery"]["acknowledgement"]
+        event_id = ack.get("event_id")
+        if (
+            ack.get("state") != "delivered"
+            or ack.get("board_acknowledged_at")
+            or event_id is None
+        ):
+            continue
+        pending.append(
+            {
+                "graph_id": str(value["graph_id"]),
+                "board": str(value.get("board") or "default"),
+                "task_id": str(value["delivery"]["owner_task_id"]),
+                "event_id": int(event_id),
+                "destination": dict(value["destination"]),
+            }
+        )
+    return pending
+
+
+def acknowledge_board_event(graph_id: str, *, event_id: int) -> bool:
+    """Record that the board now carries the platform delivery evidence."""
+    with _manifest_lock(graph_id):
+        value = load_manifest(graph_id)
+        ack = value["delivery"]["acknowledgement"]
+        if (
+            ack.get("state") != "delivered"
+            or int(ack.get("event_id") or -1) != int(event_id)
+        ):
+            return False
+        ack["board_acknowledged_at"] = _now()
+        _write_manifest(value)
+        return True
+
+
+def _requires_action(claim: dict[str, Any]) -> bool:
+    outcome = str(claim.get("outcome") or "").strip().upper()
+    decision = str(claim.get("decision") or "").strip().upper()
+    action = str(claim.get("action_required") or "").strip()
+    if outcome in {"REVISE", "BLOCKED", "FAILED"}:
+        return True
+    if action and action.casefold() not in {"none", "none.", "n/a", "not required"}:
+        return True
+    return any(token in decision for token in ("ROLLBACK", "REJECT", "BLOCK"))
+
+
+def _render_heading_and_action(claim: dict[str, Any]) -> str:
+    if not _requires_action(claim):
+        return "✅ COMPLETE"
+    action = str(claim.get("action_required") or "").strip()
+    if not action:
+        action = str(claim.get("summary") or "").strip()
+    if not action:
+        action = "Review the terminal result and provide the required approval."
+    return "🚨 ACTION REQUIRED\n• " + action[:2000]
+
+
 def render_inline_result(claim: dict[str, Any]) -> str:
     """Render a verified result inline; never turns local paths into uploads."""
     pieces: list[str] = []
@@ -592,7 +686,7 @@ def render_inline_result(claim: dict[str, Any]) -> str:
         body = body.encode("utf-8")[:_MAX_INLINE_BYTES].decode("utf-8", "ignore") + "\n\n[inline result truncated]"
     if claim.get("recovered_from_board_failure"):
         body = "Recovered directly from verified artifacts after Kanban became unreadable.\n\n" + body
-    return "✅ COMPLETE\n\n" + body
+    return _render_heading_and_action(claim) + "\n\n" + body
 
 
 def render_summary_with_link(claim: dict[str, Any]) -> str:
@@ -600,7 +694,7 @@ def render_summary_with_link(claim: dict[str, Any]) -> str:
     links = _clean_links(claim.get("artifact_links"))
     if not links:
         raise ClosureManifestError("summary_with_link requires at least one http(s) artifact link")
-    return "✅ COMPLETE\n\n" + summary + "\n\n" + "\n".join(links)
+    return _render_heading_and_action(claim) + "\n\n" + summary + "\n\n" + "\n".join(links)
 
 
 def render_delivery(claim: dict[str, Any]) -> tuple[str, list[str]]:
@@ -618,7 +712,7 @@ def render_delivery(claim: dict[str, Any]) -> tuple[str, list[str]]:
     if mode == "inline_and_attachment":
         return render_inline_result(claim), artifacts
     summary = str(claim.get("summary") or "Verified work completed.").strip()
-    return "✅ COMPLETE\n\n" + summary, artifacts
+    return _render_heading_and_action(claim) + "\n\n" + summary, artifacts
 
 
 def claim_direct_failover(graph_id: str) -> Optional[dict[str, Any]]:

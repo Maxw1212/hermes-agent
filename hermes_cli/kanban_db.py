@@ -340,6 +340,10 @@ _CURRENT_BOARD_OVERRIDE: ContextVar[str | None] = ContextVar(
     "hermes_kanban_current_board_override",
     default=None,
 )
+_DELIVERY_ORIGIN_OVERRIDE: ContextVar[Optional[dict[str, Any]]] = ContextVar(
+    "hermes_kanban_delivery_origin_override",
+    default=None,
+)
 
 
 @contextlib.contextmanager
@@ -350,6 +354,17 @@ def scoped_current_board(slug: str):
         yield
     finally:
         _CURRENT_BOARD_OVERRIDE.reset(token)
+
+
+@contextlib.contextmanager
+def scoped_delivery_origin(origin: Optional[dict[str, Any]]):
+    """Bind the exact gateway destination to in-process task creation."""
+    normalized = _normalize_delivery_origin(origin)
+    token = _DELIVERY_ORIGIN_OVERRIDE.set(normalized)
+    try:
+        yield
+    finally:
+        _DELIVERY_ORIGIN_OVERRIDE.reset(token)
 
 # Slug validator: lowercase alphanumerics, digits, hyphens; 1–64 chars.
 # Strict enough to stop traversal (`..`) and embedded path separators, loose
@@ -3228,6 +3243,8 @@ def create_task(
     # caller to remember a second subscription write.
     resolved_origin = _normalize_delivery_origin(delivery_origin)
     if resolved_origin is None:
+        resolved_origin = _DELIVERY_ORIGIN_OVERRIDE.get()
+    if resolved_origin is None:
         resolved_origin = _session_delivery_origin()
     if resolved_origin is None:
         resolved_origin = _stored_delivery_origin(
@@ -4188,7 +4205,7 @@ def _append_event(
     payload: Optional[dict] = None,
     *,
     run_id: Optional[int] = None,
-) -> None:
+) -> int:
     """Record an event row.  Called from within an already-open txn.
 
     ``run_id`` is optional: pass the current run id so UIs can group
@@ -4198,11 +4215,12 @@ def _append_event(
     """
     now = int(time.time())
     pl = json.dumps(payload, ensure_ascii=False) if payload else None
-    conn.execute(
+    cursor = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (task_id, run_id, kind, pl, now),
     )
+    return int(cursor.lastrowid)
 
 
 def _end_run(
@@ -8493,13 +8511,14 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                         summary=f"Verified by bounded continuation {task.id}: {summary}",
                         metadata=completion_metadata,
                     )
+                    control_event_id: Optional[int] = None
                     with write_txn(conn):
                         _terminal_control_mark_classified(
                             conn, task.id, event, "COMPLETE",
                             original_task_id=original_id,
                         )
                         if closed:
-                            _append_event(
+                            control_event_id = _append_event(
                                 conn, original_id, "control_complete",
                                 {
                                     "continuation_task_id": task.id,
@@ -8509,6 +8528,17 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                                 },
                             )
                     if closed:
+                        try:
+                            from hermes_cli import kanban_closure as _closure
+
+                            _closure.mark_task_verified(
+                                original_id, event_id=control_event_id,
+                            )
+                        except Exception as exc:
+                            _log.warning(
+                                "kanban closure control checkpoint failed for %s: %s",
+                                original_id, exc,
+                            )
                         result.completed.append(original_id)
                     continue
                 reason = f"ambiguous acceptance: {summary}"
@@ -8601,6 +8631,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 conn, task.id
             )
             if verified:
+                control_event_id: Optional[int] = None
                 with write_txn(conn):
                     _terminal_control_mark_classified(conn, task.id, event, "COMPLETE")
                     # Closure members are intermediate evidence. Only the root
@@ -8610,7 +8641,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                         (task.id,),
                     ).fetchone()
                     if not task.closure_root_id and not already_announced:
-                        _append_event(
+                        control_event_id = _append_event(
                             conn, task.id, "control_complete",
                             {
                                 "source_event_id": event.id,
@@ -8621,6 +8652,15 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                         )
                 if task.closure_root_id or already_announced:
                     continue
+                try:
+                    from hermes_cli import kanban_closure as _closure
+
+                    _closure.mark_task_verified(task.id, event_id=control_event_id)
+                except Exception as exc:
+                    _log.warning(
+                        "kanban closure control checkpoint failed for %s: %s",
+                        task.id, exc,
+                    )
                 result.completed.append(task.id)
                 continue
             # A worker's `complete` call is a claim, not verification. Reopen
@@ -12383,11 +12423,20 @@ def record_notify_delivery(
     notifier_profile: Optional[str] = None,
     delivered: bool,
     error: Optional[str] = None,
+    delivery_key: Optional[str] = None,
 ) -> None:
     """Append durable, non-recursive acknowledgement rows for notifier sends."""
     kind = "notification_delivered" if delivered else "notification_delivery_failed"
     with write_txn(conn):
         for event_id in event_ids:
+            if delivery_key:
+                prior = conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id=? AND kind=? "
+                    "AND json_extract(payload, '$.delivery_key')=? LIMIT 1",
+                    (task_id, kind, str(delivery_key)),
+                ).fetchone()
+                if prior:
+                    continue
             payload = {
                 "event_id": int(event_id),
                 "platform": platform,
@@ -12395,6 +12444,8 @@ def record_notify_delivery(
                 "thread_id": thread_id or "",
                 "notifier_profile": notifier_profile or "",
             }
+            if delivery_key:
+                payload["delivery_key"] = str(delivery_key)
             if error:
                 # Adapter errors can echo provider responses or request
                 # details. Keep the durable event useful but never persist

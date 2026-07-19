@@ -149,7 +149,7 @@ def test_delivery_contracts_are_explicit_and_inline_never_uploads(tmp_path, monk
         artifacts=[str(artifact)],
         metadata={"outcome": "PASS", "artifact_links": ["https://example.invalid/result"]},
     )
-    closure.mark_task_verified(owner)
+    closure.mark_task_verified(owner, event_id=100)
     claim = closure.claim_delivery_for_task(owner)
     assert claim and claim["mode"] == "inline"
     adapter = RecordingAdapter()
@@ -259,4 +259,64 @@ def test_direct_specialist_failover_is_single_claim_and_becomes_deliverable(
         "user_id": "max",
         "notifier_profile": "platform-dev",
     }
+    conn.close()
+
+
+def test_healthy_board_waits_for_control_event_and_renders_exact_action(
+    tmp_path, monkeypatch,
+):
+    conn, _root, _verifier, owner = _create_graph(tmp_path, monkeypatch)
+    action = "Approve a remediated candidate build before any production redeploy."
+    closure.record_task_result(
+        owner,
+        summary="REVISE: production acceptance rejected the candidate and rolled back.",
+        artifacts=[],
+        metadata={
+            "outcome": "REVISE",
+            "acceptance_decision": "REJECT_AND_ROLLBACK",
+            "action_required": action,
+        },
+    )
+    closure.mark_task_verified(owner)
+    assert closure.claim_delivery_for_task(owner, board_unhealthy=False) is None
+
+    closure.mark_task_verified(owner, event_id=321)
+    claim = closure.claim_delivery_for_task(owner, board_unhealthy=False)
+    assert claim is not None and claim["event_id"] == 321
+    text, _ = closure.render_delivery(claim)
+    assert text.startswith("🚨 ACTION REQUIRED\n• " + action)
+    assert "REVISE:" in text
+    conn.close()
+
+
+def test_platform_confirmation_is_mirrored_once_to_board_event(
+    tmp_path, monkeypatch,
+):
+    conn, _root, _verifier, owner = _create_graph(tmp_path, monkeypatch)
+    closure.record_task_result(
+        owner, summary="verified final result", artifacts=[],
+        metadata={"outcome": "PASS"},
+    )
+    closure.mark_task_verified(owner, event_id=444)
+    claim = closure.claim_delivery_for_task(owner)
+    assert claim is not None
+    assert closure.acknowledge_delivery(
+        claim["graph_id"], claim["claim_token"], delivered=True,
+    )
+    pending = closure.pending_board_acknowledgements()
+    assert [item["graph_id"] for item in pending] == [claim["graph_id"]]
+
+    gateway = RecoveryGateway(RecordingAdapter())
+    assert gateway._kanban_record_closure_delivery(pending[0])
+    assert gateway._kanban_record_closure_delivery(pending[0])
+    assert closure.acknowledge_board_event(claim["graph_id"], event_id=444)
+
+    delivered = [
+        event for event in kb.list_events(conn, task_id=owner)
+        if event.kind == "notification_delivered"
+    ]
+    assert len(delivered) == 1
+    assert delivered[0].payload["event_id"] == 444
+    assert delivered[0].payload["thread_id"] == "exact-thread-7"
+    assert closure.pending_board_acknowledgements() == []
     conn.close()

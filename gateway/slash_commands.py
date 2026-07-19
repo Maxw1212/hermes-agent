@@ -474,8 +474,28 @@ class GatewaySlashCommandsMixin:
 
         is_create = action == "create"
 
+        source = event.source
+        source_platform = getattr(source, "platform", None)
+        source_origin = {
+            "platform": (
+                source_platform.value
+                if hasattr(source_platform, "value")
+                else str(source_platform or "")
+            ).lower(),
+            "chat_id": str(getattr(source, "chat_id", "") or ""),
+            "thread_id": str(getattr(source, "thread_id", "") or ""),
+            "user_id": str(getattr(source, "user_id", "") or ""),
+            "notifier_profile": (
+                getattr(self, "_kanban_notifier_profile", None)
+                or self._active_profile_name()
+            ),
+        }
         try:
-            output = await asyncio.to_thread(run_slash, text)
+            output = await asyncio.to_thread(
+                run_slash,
+                text,
+                delivery_origin=source_origin if is_create else None,
+            )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 

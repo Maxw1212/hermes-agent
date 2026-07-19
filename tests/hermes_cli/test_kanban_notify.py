@@ -664,6 +664,61 @@ async def test_gateway_create_autosubscribes_on_explicit_board(kanban_home):
 
 
 @pytest.mark.asyncio
+async def test_gateway_create_current_topic_overrides_parent_stale_origin(kanban_home):
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    conn = kb.connect()
+    try:
+        parent = kb.create_task(
+            conn,
+            title="older topic parent",
+            assignee="alice",
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "chat1",
+                "thread_id": "stale-thread",
+                "notifier_profile": "platform-dev",
+            },
+            delivery_required=True,
+        )
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    event = SimpleNamespace(
+        text=(
+            f'/kanban create "new exact owner" --assignee alice '
+            f'--parent {parent} --delivery-owner'
+        ),
+        source=SimpleNamespace(
+            platform=Platform.TELEGRAM,
+            chat_id="chat1",
+            thread_id="current-thread",
+            user_id="max",
+        ),
+    )
+    out = await GatewayRunner._handle_kanban_command(runner, event)
+    assert "subscribed" in out.lower()
+
+    conn = kb.connect()
+    try:
+        task = next(item for item in kb.list_tasks(conn) if item.title == "new exact owner")
+        subs = kb.list_notify_subs(conn, task.id)
+        assert task.delivery_thread_id == "current-thread"
+        assert len(subs) == 1
+        assert subs[0]["thread_id"] == "current-thread"
+        from hermes_cli import kanban_closure as closure
+
+        manifest = closure.manifest_for_task(task.id)
+        assert manifest is not None
+        assert manifest["delivery"]["owner_task_id"] == task.id
+        assert manifest["destination"]["thread_id"] == "current-thread"
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
 async def test_notifier_uploads_artifacts_on_completion(kanban_home, tmp_path, monkeypatch):
     """When a completed event carries ``artifacts`` in its payload, the
     notifier uploads each file to the subscribed chat as a native

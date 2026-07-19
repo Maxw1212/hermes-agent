@@ -3043,7 +3043,11 @@ Read-only commands are safe while an agent is running.\
 """
 
 
-def run_slash(rest: str) -> str:
+def run_slash(
+    rest: str,
+    *,
+    delivery_origin: Optional[dict[str, Any]] = None,
+) -> str:
     """Execute a ``/kanban …`` string and return captured stdout/stderr.
 
     ``rest`` is everything after ``/kanban`` (may be empty).  Used from
@@ -3108,7 +3112,8 @@ def run_slash(rest: str) -> str:
 
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:
-            kanban_command(args)
+            with kb.scoped_delivery_origin(delivery_origin):
+                kanban_command(args)
         except SystemExit:
             pass
         except Exception as exc:

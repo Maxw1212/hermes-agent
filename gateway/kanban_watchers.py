@@ -351,10 +351,16 @@ class GatewayKanbanWatchersMixin:
                         # verification before suppressing the legacy sender so
                         # a transient post-commit file-write failure cannot
                         # strand a healthy-board delivery.
-                        if any(ev.kind == "control_complete" for ev in events):
+                        control_event = next(
+                            (ev for ev in events if ev.kind == "control_complete"),
+                            None,
+                        )
+                        if control_event is not None:
                             try:
                                 await asyncio.to_thread(
-                                    _closure.mark_task_verified, task.id
+                                    _closure.mark_task_verified,
+                                    task.id,
+                                    event_id=control_event.id,
                                 )
                             except Exception as exc:
                                 logger.warning(
@@ -881,6 +887,32 @@ class GatewayKanbanWatchersMixin:
                 strict=True,
             )
 
+    @staticmethod
+    def _kanban_record_closure_delivery(claim: dict[str, Any]) -> bool:
+        """Mirror a platform-confirmed manifest send into the board audit log."""
+        from hermes_cli import kanban_db as _kb
+
+        event_id = claim.get("event_id")
+        if event_id is None:
+            return False
+        destination = claim.get("destination") or {}
+        conn = _kb.connect(board=str(claim.get("board") or _kb.DEFAULT_BOARD))
+        try:
+            _kb.record_notify_delivery(
+                conn,
+                task_id=str(claim["task_id"]),
+                event_ids=[int(event_id)],
+                platform=str(destination.get("platform") or ""),
+                chat_id=str(destination.get("chat_id") or ""),
+                thread_id=str(destination.get("thread_id") or "") or None,
+                notifier_profile=str(destination.get("notifier_profile") or "") or None,
+                delivered=True,
+                delivery_key="closure:" + str(claim["graph_id"]),
+            )
+        finally:
+            conn.close()
+        return True
+
     async def _kanban_direct_specialist_failover(self, request: dict[str, Any]) -> None:
         """Run one board-independent specialist with a hard four-minute cap."""
         from hermes_cli import kanban_closure as _closure
@@ -967,6 +999,24 @@ class GatewayKanbanWatchersMixin:
         while self._running:
             try:
                 manifests = await asyncio.to_thread(_closure.list_manifests)
+                pending_acks = await asyncio.to_thread(
+                    _closure.pending_board_acknowledgements
+                )
+                for pending in pending_acks:
+                    try:
+                        recorded = await asyncio.to_thread(
+                            self._kanban_record_closure_delivery, pending,
+                        )
+                        if recorded:
+                            await asyncio.to_thread(
+                                _closure.acknowledge_board_event,
+                                pending["graph_id"], event_id=int(pending["event_id"]),
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "kanban closure board acknowledgement recovery failed for %s: %s",
+                            pending.get("graph_id"), exc,
+                        )
                 board_health: dict[str, tuple[bool, Optional[str]]] = {}
                 for manifest in manifests:
                     board = str(manifest.get("board") or _kb.DEFAULT_BOARD)
@@ -1030,6 +1080,20 @@ class GatewayKanbanWatchersMixin:
                             claim["graph_id"], claim["claim_token"],
                             delivered=True,
                         )
+                        try:
+                            recorded = await asyncio.to_thread(
+                                self._kanban_record_closure_delivery, claim,
+                            )
+                            if recorded:
+                                await asyncio.to_thread(
+                                    _closure.acknowledge_board_event,
+                                    claim["graph_id"], event_id=int(claim["event_id"]),
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "kanban closure board acknowledgement failed for %s: %s",
+                                claim.get("graph_id"), exc,
+                            )
                 # One direct specialist at a time, one attempt per graph. This
                 # is intentionally bounded and only runs while that graph's
                 # board is unreadable and no verified fallback exists.

@@ -177,6 +177,11 @@ async def run_bounded_message_acceptance(
             raise TelegramAcceptanceError("another acceptance run already owns this chat/topic")
         if disabled.exists():
             raise TelegramAcceptanceError(f"live sends disabled by preserved evidence: {disabled}")
+        if completed_path.exists():
+            raise TelegramAcceptanceError(
+                "live acceptance budget already exhausted for this chat/topic; "
+                f"an operator must explicitly reset preserved evidence: {completed_path}"
+            )
         if state_path.exists():
             raise TelegramAcceptanceError(
                 f"an unresolved prior send intent blocks this route: {state_path}"

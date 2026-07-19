@@ -49,6 +49,7 @@ _DEPENDENCY_STATES = frozenset({"waiting", "promotion_pending", "promoted", "can
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _WORKER_UNIT_RE = re.compile(r"(?:^|/)hermes-kanban-worker-[^/]+\.service(?:$|/)")
 _STALE_HELPER_SECONDS = 15 * 60
+_PREPARED_LAUNCH_LEASE_SECONDS = 2 * 60
 
 
 class GenerationSafetyError(RuntimeError):
@@ -150,6 +151,9 @@ def _validate_transaction(data: Any, transaction_id: str) -> dict[str, Any]:
     rollback = data.get("rollback_data") or {}
     if not _COMMIT_RE.fullmatch(str(rollback.get("source_commit") or "")):
         raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid rollback evidence")
+    launch_deadline = data.get("helper_launch_deadline")
+    if launch_deadline is not None and int(launch_deadline or 0) <= int(data.get("created_at") or 0):
+        raise GenerationSafetyError(f"generation transaction {transaction_id} has invalid helper launch lease")
     return data
 
 
@@ -218,6 +222,16 @@ def verifier_wait_reason(task_id: str) -> Optional[str]:
         if dependency.get("state") != "promoted":
             return str(tx.get("id") or "generation-verifier-wait")
     return None
+
+
+def waiting_verifier_task_ids() -> frozenset[str]:
+    """Return every verifier task still owned by an activation dependency."""
+    return frozenset(
+        str(dependency.get("task_id"))
+        for tx in list_transactions()
+        for dependency in [tx.get("activation_dependency") or {}]
+        if dependency.get("task_id") and dependency.get("state") != "promoted"
+    )
 
 
 def transition_generation(
@@ -529,6 +543,7 @@ def prepare_generation(
             "state": "prepared",
             "created_at": now,
             "updated_at": now,
+            "helper_launch_deadline": now + _PREPARED_LAUNCH_LEASE_SECONDS,
             "result": None,
             "rollback_data": _capture_interlocks(dict(rollback_data or {})),
             "worker_snapshot": workers,
@@ -868,6 +883,46 @@ def write_runtime_marker(*, pid: int, source_path: Path | str, source_commit: st
     return marker
 
 
+def _pid_owns_loopback_listener(pid: int, health_url: str) -> bool:
+    """Prove the health listener socket belongs to the gateway service PID."""
+    try:
+        port = urllib.parse.urlparse(health_url).port
+    except ValueError:
+        return False
+    if not port or int(pid or 0) <= 0:
+        return False
+    socket_inodes: set[str] = set()
+    try:
+        for fd in Path(f"/proc/{int(pid)}/fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            match = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if match:
+                socket_inodes.add(match.group(1))
+    except OSError:
+        return False
+    if not socket_inodes:
+        return False
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            rows = table.read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 10 or fields[3] != "0A":
+                continue
+            try:
+                local_port = int(fields[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            if local_port == port and fields[9] in socket_inodes:
+                return True
+    return False
+
+
 def register_gateway_runtime(source_path: Optional[Path | str] = None) -> dict[str, Any]:
     source = Path(source_path) if source_path is not None else Path(__file__).resolve().parents[1]
     try:
@@ -904,6 +959,9 @@ def probe_gateway_runtime(tx: dict[str, Any]) -> dict[str, Any]:
     if healthy and not health_url:
         healthy = False
         error = "a local application health URL is required for readiness"
+    elif healthy and not _pid_owns_loopback_listener(pid, health_url):
+        healthy = False
+        error = "the gateway MainPID does not own the configured loopback health listener"
     elif healthy:
         try:
             with urllib.request.urlopen(health_url, timeout=5) as response:  # noqa: S310 - operator-supplied local health URL
@@ -912,9 +970,15 @@ def probe_gateway_runtime(tx: dict[str, Any]) -> dict[str, Any]:
                     error = f"health URL returned HTTP {response.status}"
                 else:
                     payload = json.loads(response.read().decode("utf-8"))
-                    healthy = isinstance(payload, dict) and payload.get("status") == "ok"
+                    healthy = bool(
+                        isinstance(payload, dict)
+                        and payload.get("status") == "ok"
+                        and payload.get("platform") == "hermes-agent"
+                        and isinstance(payload.get("version"), str)
+                        and payload["version"]
+                    )
                     if not healthy:
-                        error = "health URL did not return the Hermes status=ok contract"
+                        error = "health URL did not return the Hermes gateway health contract"
         except Exception as exc:
             healthy = False
             error = f"health URL failed: {exc}"
@@ -987,6 +1051,11 @@ def _promote_verifier(tx: dict[str, Any]) -> None:
                     "generation_verifier_promoted",
                     {"transaction_id": tx["id"], "new_pid": (tx.get("result") or {}).get("new_pid")},
                 )
+        promoted_dependency = dict(dep)
+        promoted_dependency["state"] = "promoted"
+        transition_generation(
+            tx["id"], "verified", activation_dependency=promoted_dependency
+        )
         kb.recompute_ready(conn)
 
 
@@ -1218,6 +1287,27 @@ def reconcile_generation_transactions() -> list[str]:
                     "failed",
                     result={
                         "error": "generation helper exited before claiming activation ownership",
+                        "failed_at": _now(),
+                    },
+                    activation_dependency=dependency,
+                )
+                _record_generation_failure(terminal)
+                reconciled.append(tx["id"])
+                continue
+            if tx.get("state") == "prepared":
+                deadline = int(
+                    tx.get("helper_launch_deadline")
+                    or int(tx.get("created_at") or 0) + _PREPARED_LAUNCH_LEASE_SECONDS
+                )
+                if _now() <= deadline:
+                    continue
+                dependency = dict(dep)
+                dependency["state"] = "cancelled"
+                terminal = transition_generation(
+                    tx["id"],
+                    "failed",
+                    result={
+                        "error": "generation helper launch ownership deadline expired",
                         "failed_at": _now(),
                     },
                     activation_dependency=dependency,

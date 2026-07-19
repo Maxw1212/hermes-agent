@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -428,6 +429,35 @@ def test_dispatcher_blocks_all_spawns_during_active_generation(
         assert result.generation_blocked is not None
 
 
+def test_waiting_verifier_is_not_promoted_or_reported_spawnable(
+    generation_home, tmp_path, all_assignees_spawnable
+):
+    with kb.connect() as conn:
+        verifier_id = kb.create_task(conn, title="verify generation", assignee="worker")
+    tx = kg.prepare_generation(
+        requested_source_commit="a" * 40,
+        source_path=tmp_path,
+        requesting_task_id="t_request",
+        requesting_run_id=7,
+        verifier_task_id=verifier_id,
+        verifier_board="default",
+        exact_origin=_origin(),
+        old_pid=40001,
+        rollback_data={"source_commit": "b" * 40},
+        worker_snapshot=[],
+        validate_source=False,
+        validate_verifier=False,
+    )
+
+    with kb.connect() as conn:
+        assert kb.recompute_ready(conn) == 0
+        verifier = kb.get_task(conn, verifier_id)
+        assert verifier is not None
+        assert verifier.status == "todo"
+        assert verifier.result == f"generation-activation:{tx['id']}"
+        assert kb.has_spawnable_ready(conn) is False
+
+
 def test_reconcile_after_result_write_crash_verifies_and_promotes_exactly_once(
     generation_home, tmp_path, monkeypatch
 ):
@@ -723,6 +753,38 @@ def test_reconcile_leaves_live_preclaim_helper_prepared(
     assert kg.load_transaction(tx["id"])["state"] == "prepared"
 
 
+def test_reconcile_terminalizes_stale_prepared_transaction_without_helper(
+    generation_home, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(kg, "_now", lambda: 100)
+    tx = kg.prepare_generation(
+        requested_source_commit="a" * 40,
+        source_path=tmp_path,
+        requesting_task_id="t_request",
+        requesting_run_id=7,
+        verifier_task_id="t_verify",
+        verifier_board="default",
+        exact_origin=_origin(),
+        old_pid=40001,
+        rollback_data={"source_commit": "b" * 40},
+        worker_snapshot=[],
+        validate_source=False,
+        validate_verifier=False,
+    )
+    monkeypatch.setattr(kg, "_now", lambda: 100 + kg._PREPARED_LAUNCH_LEASE_SECONDS + 1)
+    failures = []
+    monkeypatch.setattr(kg, "_record_generation_failure", failures.append)
+
+    reconciled = kg.reconcile_generation_transactions()
+
+    assert reconciled == [tx["id"]]
+    current = kg.load_transaction(tx["id"])
+    assert current["state"] == "failed"
+    assert current["activation_dependency"]["state"] == "cancelled"
+    assert "launch ownership deadline" in current["result"]["error"]
+    assert failures == [current]
+
+
 def test_success_restores_interlock_records_evidence_and_promotes_once(
     generation_home, tmp_path, monkeypatch
 ):
@@ -1012,6 +1074,23 @@ def test_runtime_probe_requires_application_health_contract(
     assert "health URL is required" in result["error"]
 
 
+def test_loopback_listener_ownership_is_bound_to_exact_pid():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        assert kg._pid_owns_loopback_listener(
+            os.getpid(), f"http://127.0.0.1:{port}/health"
+        ) is True
+        assert kg._pid_owns_loopback_listener(
+            999999, f"http://127.0.0.1:{port}/health"
+        ) is False
+    finally:
+        listener.close()
+
+
 def test_runtime_probe_accepts_exact_local_health_contract(
     generation_home, tmp_path, monkeypatch
 ):
@@ -1049,9 +1128,10 @@ def test_runtime_probe_accepts_exact_local_health_contract(
             return False
 
         def read(self):
-            return b'{"status":"ok"}'
+            return b'{"status":"ok","platform":"hermes-agent","version":"1.2.3"}'
 
     monkeypatch.setattr(kg.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr(kg, "_pid_owns_loopback_listener", lambda *_args: True)
 
     result = kg.probe_gateway_runtime(tx)
 
@@ -1061,6 +1141,38 @@ def test_runtime_probe_accepts_exact_local_health_contract(
         "source_commit": "a" * 40,
         "error": "",
     }
+
+
+def test_runtime_probe_rejects_health_responder_not_owned_by_gateway_pid(
+    generation_home, tmp_path, monkeypatch
+):
+    tx = kg.prepare_generation(
+        requested_source_commit="a" * 40,
+        source_path=tmp_path,
+        requesting_task_id="t_request",
+        requesting_run_id=7,
+        verifier_task_id="t_verify",
+        verifier_board="default",
+        exact_origin=_origin(),
+        old_pid=40001,
+        rollback_data={"source_commit": "b" * 40},
+        worker_snapshot=[],
+        health_url="http://127.0.0.1:8642/health",
+        validate_source=False,
+        validate_verifier=False,
+    )
+    kg.write_runtime_marker(pid=50001, source_path=tmp_path, source_commit="a" * 40)
+    monkeypatch.setattr(
+        kg,
+        "_systemctl",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="50001\n"),
+    )
+    monkeypatch.setattr(kg, "_pid_owns_loopback_listener", lambda *_args: False)
+
+    result = kg.probe_gateway_runtime(tx)
+
+    assert result["healthy"] is False
+    assert "does not own" in result["error"]
 
 
 def test_generation_diagnostics_cover_pending_failed_stale_and_drift(

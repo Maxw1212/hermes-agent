@@ -74,6 +74,31 @@ def test_acceptance_uses_one_exact_send_and_delete(tmp_path):
     assert len(list(tmp_path.glob("*.last.json"))) == 1
 
 
+def test_completed_route_exhausts_budget_until_operator_resets_evidence(tmp_path):
+    first = FakeTelegram()
+    run(run_bounded_message_acceptance(
+        send_message=first.send_message,
+        delete_message=first.delete_message,
+        chat_id=-10042,
+        thread_id=77,
+        evidence_dir=tmp_path,
+        observe_updates=lambda: [],
+    ))
+
+    second = FakeTelegram()
+    with pytest.raises(TelegramAcceptanceError, match="budget already exhausted"):
+        run(run_bounded_message_acceptance(
+            send_message=second.send_message,
+            delete_message=second.delete_message,
+            chat_id=-10042,
+            thread_id=77,
+            evidence_dir=tmp_path,
+            observe_updates=lambda: [],
+        ))
+
+    assert second.calls == []
+
+
 def test_budget_rejects_more_than_one_before_any_api_call(tmp_path):
     telegram = FakeTelegram()
 

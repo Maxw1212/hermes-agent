@@ -4353,6 +4353,9 @@ def recompute_ready(
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
+    from hermes_cli.kanban_generation import waiting_verifier_task_ids
+
+    generation_waiters = waiting_verifier_task_ids()
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
@@ -4362,6 +4365,8 @@ def recompute_ready(
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
+            if str(task_id) in generation_waiters:
+                continue
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Worker / operator asked for human review — do not
                 # silently auto-recover.  ``unblock_task`` is the only
@@ -4423,6 +4428,10 @@ def claim_task(
     Returns the claimed ``Task`` on success, ``None`` if the task was
     already claimed (or is not in ``ready`` status).
     """
+    from hermes_cli.kanban_generation import verifier_wait_reason
+
+    if verifier_wait_reason(str(task_id)) is not None:
+        return None
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -10122,7 +10131,7 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     the warning still fires in degraded environments.
     """
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT id, assignee FROM tasks "
         "WHERE status = 'ready' AND assignee IS NOT NULL "
         "    AND claim_lock IS NULL"
     ).fetchall()
@@ -10133,7 +10142,12 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     except Exception:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
+    from hermes_cli.kanban_generation import waiting_verifier_task_ids
+
+    generation_waiters = waiting_verifier_task_ids()
     for row in rows:
+        if str(row["id"]) in generation_waiters:
+            continue
         if profile_exists(row["assignee"]):
             return True
     return False

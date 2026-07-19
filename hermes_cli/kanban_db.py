@@ -125,6 +125,10 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # unblocking them only to have the worker re-block for the same reason.
 # ``None`` = legacy/un-typed block (treated as a generic human blocker).
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_COMPLETION_CONTRACTS = {
+    "implementation", "verification", "review", "operations",
+}
+VALID_TERMINAL_OUTCOMES = {"PASS", "REVISE", "BLOCKED", "FAILED"}
 
 # After a task has been blocked, unblocked, and re-blocked this many times for
 # the same (truly-blocked) reason, the unblock-loop breaker stops trusting the
@@ -904,6 +908,10 @@ class Task:
     # Goal-loop turn budget for ``goal_mode`` workers. ``None`` falls
     # through to the goals engine default (``goals.DEFAULT_MAX_TURNS``).
     goal_max_turns: Optional[int] = None
+    # Fail-closed semantic completion contract. NULL preserves legacy cards.
+    completion_contract: Optional[str] = None
+    # Last validated structured terminal outcome. NULL for legacy/in-flight cards.
+    completion_outcome: Optional[str] = None
     # Originating chat/agent session id, when the task was created from
     # within an agent loop that propagated ``HERMES_SESSION_ID``. NULL for
     # tasks created from the CLI, the dashboard, or any path that doesn't
@@ -1001,6 +1009,16 @@ class Task:
             ),
             goal_max_turns=(
                 row["goal_max_turns"] if "goal_max_turns" in keys and row["goal_max_turns"] else None
+            ),
+            completion_contract=(
+                row["completion_contract"]
+                if "completion_contract" in keys and row["completion_contract"]
+                else None
+            ),
+            completion_outcome=(
+                row["completion_outcome"]
+                if "completion_outcome" in keys and row["completion_outcome"]
+                else None
             ),
             session_id=(
                 row["session_id"] if "session_id" in keys else None
@@ -1213,6 +1231,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
+    -- Semantic completion contract. NULL keeps legacy completion behavior.
+    completion_contract  TEXT,
+    -- Last validated structured terminal outcome; NULL while in flight/legacy.
+    completion_outcome   TEXT,
     -- Originating chat/agent session id when the task was created from
     -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
     -- for tasks created from the CLI, dashboard, or any path that doesn't
@@ -2075,6 +2097,17 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         # Per-task goal-loop turn budget. NULL = goals-engine default.
         _add_column_if_missing(
             conn, "tasks", "goal_max_turns", "goal_max_turns INTEGER"
+        )
+
+    if "completion_contract" not in cols:
+        # Existing rows deliberately remain NULL for backward compatibility.
+        _add_column_if_missing(
+            conn, "tasks", "completion_contract", "completion_contract TEXT"
+        )
+
+    if "completion_outcome" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "completion_outcome", "completion_outcome TEXT"
         )
 
     if "session_id" not in cols:
@@ -3041,6 +3074,7 @@ def create_task(
     max_retries: Optional[int] = None,
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
+    completion_contract: Optional[str] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
     board: Optional[str] = None,
@@ -3080,6 +3114,13 @@ def create_task(
     if initial_status not in VALID_INITIAL_STATUSES:
         raise ValueError(
             f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}"
+        )
+    if completion_contract is not None:
+        completion_contract = str(completion_contract).strip().lower() or None
+    if completion_contract not in VALID_COMPLETION_CONTRACTS | {None}:
+        raise ValueError(
+            "completion_contract must be one of "
+            f"{sorted(VALID_COMPLETION_CONTRACTS)} (or omit it)"
         )
     if workspace_kind not in VALID_WORKSPACE_KINDS:
         raise ValueError(
@@ -3374,11 +3415,12 @@ def create_task(
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        skills, max_retries, goal_mode, goal_max_turns,
+                        completion_contract, session_id,
                         delivery_required, delivery_platform, delivery_chat_id,
                         delivery_thread_id, delivery_user_id, delivery_profile,
                         closure_root_id, closure_owner
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3400,6 +3442,7 @@ def create_task(
                         int(max_retries) if max_retries is not None else None,
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
+                        completion_contract,
                         session_id,
                         1 if delivery_required else 0,
                         resolved_origin["platform"] if resolved_origin else None,
@@ -3451,6 +3494,7 @@ def create_task(
                         "branch_name": candidate_branch_name,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
+                        "completion_contract": completion_contract,
                         "resources": [
                             {"resource": r, "mode": m, "source": s}
                             for r, m, s in candidate_resource_claims
@@ -5047,6 +5091,91 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
+class CompletionRejectedError(ValueError):
+    """Raised when a structured task's semantic completion contract fails."""
+
+    def __init__(self, reasons: Iterable[str]):
+        self.reasons = tuple(str(reason)[:200] for reason in reasons)
+        super().__init__("completion rejected: " + "; ".join(self.reasons))
+
+
+def _completion_contract_reasons(
+    contract: Optional[str], summary: Optional[str], result: Optional[str],
+    metadata: Optional[dict],
+) -> list[str]:
+    """Return bounded semantic rejection reasons; legacy cards return none."""
+    if not contract:
+        return []
+    reasons: list[str] = []
+    md = metadata if isinstance(metadata, dict) else {}
+    outcome = str(md.get("outcome") or "").strip().upper()
+    no_change = md.get("no_change_proof")
+    accepted_no_change = (
+        isinstance(no_change, dict)
+        and no_change.get("accepted") is True
+        and bool(str(no_change.get("reason") or "").strip())
+    )
+    if outcome not in VALID_TERMINAL_OUTCOMES:
+        reasons.append("metadata.outcome must be PASS, REVISE, BLOCKED, or FAILED")
+    if contract in {"implementation", "verification", "operations"} and outcome != "PASS":
+        reasons.append(f"{contract} completion requires outcome PASS")
+    if contract == "review":
+        findings = md.get("findings")
+        if findings and outcome != "REVISE":
+            reasons.append("review findings require outcome REVISE")
+        elif not findings and outcome != "PASS":
+            reasons.append("review without findings requires outcome PASS")
+
+    prose = "\n".join(part for part in (summary, result) if part).casefold()
+    contradictions = (
+        (r"\brevise\b", "completion prose says REVISE"),
+        (r"(?<!no )\bunresolved\b", "completion prose says unresolved work remains"),
+        (r"\bincomplete\b", "completion prose says work is incomplete"),
+        (r"\bno\s+pass\b", "completion prose says there is no PASS"),
+        (r"\bno\s+(?:files?|source changes?)\s+(?:were\s+)?modified\b", "completion prose says no files were modified"),
+        (r"\breview[- ]only\b", "completion prose says the result is review-only"),
+    )
+    for pattern, reason in contradictions if contract != "review" else ():
+        if reason == "completion prose says no files were modified" and accepted_no_change:
+            continue
+        if re.search(pattern, prose):
+            reasons.append(reason)
+
+    evidence = (
+        md.get("tests") or md.get("acceptance") or md.get("tests_run")
+        or md.get("verification")
+    )
+    if contract in {"implementation", "verification", "operations"} and not evidence:
+        reasons.append(f"{contract} completion requires tests or acceptance evidence")
+    if contract == "implementation":
+        sha = str(md.get("commit_sha") or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", sha) and not accepted_no_change:
+            reasons.append(
+                "implementation completion requires a 40-character commit_sha "
+                "or an accepted no_change_proof"
+            )
+    return list(dict.fromkeys(reasons))[:8]
+
+
+def _record_completion_rejection(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int], reasons: list[str],
+) -> None:
+    """Append exactly one event for this rejected call without ending its run."""
+    reason_codes = []
+    for reason in reasons:
+        code = re.sub(r"[^a-z0-9]+", "_", reason.casefold()).strip("_")[:64]
+        reason_codes.append(code or "contract_rejected")
+    _append_event(
+        conn, task_id, "completion_rejected",
+        {
+            "reason_codes": reason_codes[:8],
+            "reasons": reasons[:8],
+            "instruction": "Continue the required work; checkpoint or create one bounded continuation before 75% of the run budget.",
+        },
+        run_id=run_id,
+    )
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -5087,6 +5216,16 @@ def complete_task(
     """
     now = int(time.time())
 
+    task = get_task(conn, task_id)
+    if task is None:
+        return False
+    if expected_run_id is not None and (
+        task.status != "running"
+        or task.current_run_id is None
+        or int(task.current_run_id) != int(expected_run_id)
+    ):
+        return False
+
     # Gate: verify created_cards BEFORE the main write txn. A rejected
     # completion still needs an auditable event, so we emit it in a
     # tiny dedicated txn, then raise. The caller is responsible for
@@ -5114,8 +5253,27 @@ def complete_task(
     else:
         verified_cards = []
 
+    rejection_reasons = _completion_contract_reasons(
+        task.completion_contract, summary, result, metadata,
+    )
+    if rejection_reasons:
+        with write_txn(conn):
+            # Re-read under the write lock so rejection cannot attach to a stale run.
+            current = get_task(conn, task_id)
+            if current is not None and (
+                expected_run_id is None or current.current_run_id == expected_run_id
+            ):
+                _record_completion_rejection(
+                    conn, task_id, current.current_run_id, rejection_reasons,
+                )
+        raise CompletionRejectedError(rejection_reasons)
+
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
+    )
+    completion_outcome = (
+        str(metadata.get("outcome") or "").upper()
+        if task.completion_contract and isinstance(metadata, dict) else None
     )
     with write_txn(conn):
         if expected_run_id is None:
@@ -5124,6 +5282,7 @@ def complete_task(
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       completion_outcome = ?,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -5133,7 +5292,7 @@ def complete_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                 """,
-                (result, now, task_id),
+                (result, completion_outcome, now, task_id),
             )
         else:
             cur = conn.execute(
@@ -5141,6 +5300,7 @@ def complete_task(
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       completion_outcome = ?,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -5151,7 +5311,7 @@ def complete_task(
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
                 """,
-                (result, now, task_id, int(expected_run_id)),
+                (result, completion_outcome, now, task_id, int(expected_run_id)),
             )
         if cur.rowcount != 1:
             return False
@@ -5194,6 +5354,9 @@ def complete_task(
             "result_len": len(result) if result else 0,
             "summary": ev_summary or None,
         }
+        if task and task.completion_contract and isinstance(metadata, dict):
+            completed_payload["outcome"] = str(metadata.get("outcome") or "").upper()
+            completed_payload["completion_contract"] = task.completion_contract
         if verified_cards:
             completed_payload["verified_cards"] = verified_cards
         # Carry artifact paths in the event payload so the gateway
@@ -7232,6 +7395,12 @@ def _terminal_control_completion_verified(
         metadata = parsed if isinstance(parsed, dict) else None
     except (TypeError, ValueError, json.JSONDecodeError):
         metadata = None
+    if task and task.completion_contract:
+        reasons = _completion_contract_reasons(
+            task.completion_contract, summary, task.result, metadata,
+        )
+        if reasons:
+            return False, "; ".join(reasons), metadata
     artifacts = metadata.get("artifacts") if metadata else None
     if isinstance(artifacts, (list, tuple)):
         attachment_rows = conn.execute(
@@ -7809,7 +7978,8 @@ def _repair_closure_state(conn: sqlite3.Connection) -> None:
             ).fetchone()
             if unresolved and root and root["status"] == "done":
                 conn.execute(
-                    "UPDATE tasks SET status='blocked', completed_at=NULL WHERE id=?",
+                    "UPDATE tasks SET status='blocked', completed_at=NULL, "
+                    "completion_outcome=NULL WHERE id=?",
                     (root_id,),
                 )
                 _append_event(
@@ -7913,6 +8083,7 @@ def _repair_closure_state(conn: sqlite3.Connection) -> None:
             max_retries=1,
             goal_mode=True,
             goal_max_turns=min(int(root.goal_max_turns or 8), 8),
+            completion_contract="verification",
             session_id=root.session_id,
             resources=resources,
             delivery_required=(
@@ -8092,18 +8263,17 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                                     },
                                 )
                         continue
+                    completion_metadata = dict(metadata or {})
+                    completion_metadata["terminal_control"] = {
+                        "continuation_task_id": task.id,
+                        "source_event_id": event.id,
+                        "verification": "pass",
+                    }
                     closed = complete_task(
                         conn,
                         original_id,
                         summary=f"Verified by bounded continuation {task.id}: {summary}",
-                        metadata={
-                            "terminal_control": {
-                                "continuation_task_id": task.id,
-                                "source_event_id": event.id,
-                                "verification": "pass",
-                            },
-                            "continuation_metadata": metadata or {},
-                        },
+                        metadata=completion_metadata,
                     )
                     with write_txn(conn):
                         _terminal_control_mark_classified(
@@ -8314,6 +8484,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 max_retries=1,
                 goal_mode=True,
                 goal_max_turns=min(int(task.goal_max_turns or 8), 8),
+                completion_contract="verification",
                 session_id=task.session_id,
                 board=get_current_board(),
                 resources=resources,
@@ -9415,6 +9586,7 @@ def _record_task_failure(
     release_claim: bool = False,
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
+    expected_run_id: Optional[int] = None,
 ) -> bool:
     """Record a non-success outcome (spawn_failed / crashed / timed_out)
     and maybe trip the circuit breaker.
@@ -9462,11 +9634,23 @@ def _record_task_failure(
     blocked = False
     with write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries "
+            "SELECT consecutive_failures, status, max_retries, current_run_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
             return False
+        if expected_run_id is not None:
+            open_run = conn.execute(
+                "SELECT 1 FROM task_runs WHERE id=? AND task_id=? "
+                "AND status='running' AND ended_at IS NULL",
+                (int(expected_run_id), task_id),
+            ).fetchone()
+            if (
+                row["status"] != "running"
+                or row["current_run_id"] != int(expected_run_id)
+                or open_run is None
+            ):
+                return False
         failures = int(row["consecutive_failures"]) + 1
         cur_status = row["status"]
 
@@ -11212,6 +11396,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     lines.append("")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
     lines.append(f"Status:   {task.status}")
+    if task.completion_contract:
+        lines.append(f"Completion contract: {task.completion_contract}")
     if task.tenant:
         lines.append(f"Tenant:   {task.tenant}")
     lines.append(f"Workspace: {task.workspace_kind} @ {task.workspace_path or '(unresolved)'}")
@@ -11227,6 +11413,19 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
     lines.append("")
+
+    if task.completion_contract:
+        lines.append("## Structured completion requirements")
+        lines.append(
+            "`kanban_complete` must include `metadata.outcome` and durable "
+            "contract evidence. Implementation, verification, and operations "
+            "cards require outcome `PASS` plus tests/acceptance evidence; "
+            "implementation also requires a commit SHA or an explicitly "
+            "accepted no-change proof. Review cards use `REVISE` when findings "
+            "remain and `PASS` only when there are no findings. Contradictory "
+            "prose is rejected without ending the active run or releasing its lease."
+        )
+        lines.append("")
 
     if task.body and task.body.strip():
         lines.append("## Body")

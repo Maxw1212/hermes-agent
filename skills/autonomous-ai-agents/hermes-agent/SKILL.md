@@ -785,6 +785,13 @@ sessions still have zero `kanban_*` schema footprint unless configured.
   `kanban_link`; profiles that explicitly enable the `kanban` toolset
   outside a dispatcher-spawned task also get `kanban_list` and
   `kanban_unblock` for board routing.
+- **Structured completion contracts:** new implementation, verification,
+  review, and operations cards can opt into a fail-closed
+  `completion_contract`. Their `kanban_complete` metadata must include a
+  terminal `outcome`; implementation/verification/operations require `PASS`
+  and acceptance evidence, and implementation additionally requires a commit
+  SHA or explicitly accepted no-change proof. A rejected handoff leaves the
+  active run and lease intact so the worker can continue.
 - **Dispatcher** runs inside the gateway by default
   (`kanban.dispatch_in_gateway: true`) — reclaims stale claims,
   promotes ready tasks, atomically claims, spawns assigned profiles.

@@ -908,13 +908,19 @@ Runs are also where **structured handoff** lives. When a worker completes a task
 - `metadata` (tool param) / `--metadata` (CLI) — free-form JSON dict on the run; children see it serialized alongside the summary.
 - `result` (tool param) / `--result` (CLI) — short log line that goes on the task row (legacy field, kept for back-compat).
 
+### Fail-closed completion contracts
+
+New cards can declare `--completion-contract implementation|verification|review|operations` (or `completion_contract` through the tool/dashboard API). Existing cards keep `NULL` and retain legacy completion behavior. Contract cards require `metadata.outcome` to be one of `PASS`, `REVISE`, `BLOCKED`, or `FAILED`. Implementation, verification, and operations cards only complete with `PASS` plus tests or acceptance evidence; implementation also requires a 40-character `commit_sha` or an explicitly accepted `no_change_proof`. Review cards may finish with `REVISE` when structured findings are present.
+
+Contradictory handoffs such as “REVISE”, “unresolved”, “review-only”, or “no files modified” cannot close implementation/verification work. The kernel leaves the task, active run, and lease unchanged, emits one `completion_rejected` event per rejected call with bounded reason codes, and tells the worker to continue or checkpoint/create one bounded continuation before 75% of its run budget. Rejections never emit `completed`, `control_complete`, or gateway completion delivery. Terminal control consumes the validated structured outcome rather than trusting completion prose alone.
+
 Downstream children read the most recent completed run's summary + metadata for each parent. Retrying workers read the prior attempts on their own task (outcome, summary, error) so they don't repeat a path that already failed.
 
 ```
 # What a worker actually does — a tool call, from inside the agent loop:
 kanban_complete(
     summary="implemented token bucket, keys on user_id with IP fallback, all tests pass",
-    metadata={"changed_files": ["limiter.py", "tests/test_limiter.py"], "tests_run": 14},
+    metadata={"outcome": "PASS", "commit_sha": "<40-hex-sha>", "changed_files": ["limiter.py", "tests/test_limiter.py"], "tests": ["focused suite: PASS"]},
     result="rate limiter shipped",
 )
 ```

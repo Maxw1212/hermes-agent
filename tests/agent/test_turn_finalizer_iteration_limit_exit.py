@@ -270,6 +270,7 @@ def test_pending_response_does_not_mask_later_terminal_exit(
 def test_pending_response_records_distinct_kanban_iteration_exhaustion(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
     record = MagicMock(name="record_task_failure")
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_db.connect", lambda: conn)
@@ -299,4 +300,5 @@ def test_pending_response_records_distinct_kanban_iteration_exhaustion(monkeypat
             "budget_used": 60,
             "budget_max": 60,
         },
+        expected_run_id=42,
     )

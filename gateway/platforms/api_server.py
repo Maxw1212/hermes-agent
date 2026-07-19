@@ -4079,6 +4079,8 @@ class APIServerAdapter(BasePlatformAdapter):
             "started_at": task.started_at,
             "completed_at": task.completed_at,
             "tenant": task.tenant,
+            "completionContract": task.completion_contract,
+            "completionOutcome": task.completion_outcome,
             "board": board,
         }
 
@@ -4182,6 +4184,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 workspace_path=(str(body["workspacePath"]) if body.get("workspacePath") else None),
                 idempotency_key=(str(body["idempotencyKey"]) if body.get("idempotencyKey") else None),
                 initial_status=str(body.get("initialStatus") or "running"),
+                completion_contract=(
+                    str(body["completionContract"])
+                    if body.get("completionContract") is not None else None
+                ),
                 board=board,
             )
             task = kanban_db.get_task(conn, task_id)

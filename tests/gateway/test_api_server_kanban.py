@@ -64,6 +64,7 @@ async def test_create_get_comment_and_bounded_log_contract(kanban_home):
                 "tenant": "hermes-chat",
                 "initialStatus": "running",
                 "idempotencyKey": "hermes-chat:test:1",
+                "completionContract": "review",
             },
         )
         assert created.status == 201
@@ -81,6 +82,8 @@ async def test_create_get_comment_and_bounded_log_contract(kanban_home):
             "completed_at": None,
             "tenant": "hermes-chat",
             "board": "default",
+            "completionContract": "review",
+            "completionOutcome": None,
         }
         assert "workspace_path" not in payload["task"]
         assert "body" not in payload["task"]

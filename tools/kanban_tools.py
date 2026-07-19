@@ -378,6 +378,8 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
         "title": task.title,
         "assignee": task.assignee,
         "status": task.status,
+        "completion_contract": task.completion_contract,
+        "completion_outcome": task.completion_outcome,
         "priority": task.priority,
         "tenant": task.tenant,
         "workspace_kind": task.workspace_kind,
@@ -427,6 +429,7 @@ def _handle_show(args: dict, **kw) -> str:
                 return {
                     "id": t.id, "title": t.title, "body": t.body,
                     "assignee": t.assignee, "status": t.status,
+                    "completion_contract": t.completion_contract,
                     "tenant": t.tenant, "priority": t.priority,
                     "workspace_kind": t.workspace_kind,
                     "workspace_path": t.workspace_path,
@@ -699,6 +702,15 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"Retry kanban_complete with the same summary/metadata "
                     f"and either drop these ids from created_cards, or pass "
                     f"created_cards=[] to skip the card-claim check entirely."
+                )
+            except kb.CompletionRejectedError as contract_err:
+                return tool_error(
+                    f"kanban_complete rejected by the task's structured completion "
+                    f"contract: {'; '.join(contract_err.reasons)}. The task, active "
+                    f"run, and lease are unchanged. Continue the required work and "
+                    f"retry with metadata.outcome plus durable acceptance evidence; "
+                    f"checkpoint or create one bounded continuation before 75% of "
+                    f"the run budget."
                 )
             if not ok:
                 return tool_error(
@@ -1226,6 +1238,7 @@ def _handle_create(args: dict, **kw) -> str:
     if goal_bool_error:
         return tool_error(goal_bool_error)
     goal_max_turns = args.get("goal_max_turns")
+    completion_contract = args.get("completion_contract")
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
@@ -1271,6 +1284,7 @@ def _handle_create(args: dict, **kw) -> str:
                 goal_max_turns=(
                     int(goal_max_turns) if goal_max_turns is not None else None
                 ),
+                completion_contract=completion_contract,
                 initial_status=str(initial_status),
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
@@ -1587,9 +1601,11 @@ KANBAN_COMPLETE_SCHEMA = {
             "metadata": {
                 "type": "object",
                 "description": (
-                    "Free-form dict of structured facts about this "
-                    "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
-                    "\"findings\": [...]}. Surfaced to downstream "
+                    "Structured facts about this attempt. Tasks with a persisted "
+                    "completion contract require outcome=PASS|REVISE|BLOCKED|FAILED "
+                    "plus contract-specific evidence; legacy tasks remain compatible. "
+                    "Other fields remain free-form — {\"changed_files\": [...], "
+                    "\"tests_run\": 12, \"findings\": [...]}. Surfaced to downstream "
                     "workers alongside ``summary``."
                 ),
             },
@@ -2037,6 +2053,15 @@ KANBAN_CREATE_SCHEMA = {
                     "continuation turns the worker may take before the task "
                     "is blocked for review. Ignored unless goal_mode is "
                     "true. Defaults to the goal-engine default (20)."
+                ),
+            },
+            "completion_contract": {
+                "type": "string",
+                "enum": ["implementation", "verification", "review", "operations"],
+                "description": (
+                    "Optional fail-closed semantic completion contract. Legacy "
+                    "cards omit it; new implementation and verification work "
+                    "should set it."
                 ),
             },
             "board": _board_schema_prop(),

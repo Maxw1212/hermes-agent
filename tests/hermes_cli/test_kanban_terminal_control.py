@@ -131,7 +131,12 @@ def test_completed_continuation_verifies_and_closes_original_and_promotes_child(
             conn,
             continuation,
             summary="Proof exists and was inspected.",
-            metadata={"artifacts": [str(artifact)], "verification": "pass"},
+            metadata={
+                "outcome": "PASS",
+                "acceptance": ["artifact inspection: PASS"],
+                "artifacts": [str(artifact)],
+                "verification": "pass",
+            },
         )
 
         result = kb.terminal_control_tick(conn)
@@ -163,9 +168,15 @@ def test_completed_closure_owner_with_required_child_keeps_root_in_progress(tmp_
         kb.link_tasks(conn, owner, required)
         assert kb.get_task(conn, required).closure_root_id == root
         assert kb.get_task(conn, grandchild).closure_root_id == root
+        completion_metadata = {
+            "outcome": "PASS",
+            "acceptance": ["checkpoint inspection: PASS"],
+            "artifacts": [str(artifact)],
+            "verification": "pass",
+        }
         kb.complete_task(
             conn, owner, summary="checkpoint verified",
-            metadata={"artifacts": [str(artifact)], "verification": "pass"},
+            metadata=completion_metadata,
         )
 
         first = kb.terminal_control_tick(conn)

@@ -129,6 +129,11 @@ def finalize_turn(
                             "budget_used": api_call_count,
                             "budget_max": agent.max_iterations,
                         },
+                        expected_run_id=(
+                            int(os.environ["HERMES_KANBAN_RUN_ID"])
+                            if os.environ.get("HERMES_KANBAN_RUN_ID", "").isdigit()
+                            else None
+                        ),
                     )
                     logger.info(
                         "recorded budget-exhausted failure for task %s (%d/%d)",

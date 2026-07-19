@@ -672,6 +672,12 @@ hermes kanban notify-unsubscribe t_abcd \
 
 运行也是**结构化交接**所在的地方。当 worker 完成任务（通过 `kanban_complete(...)`）时，它可以传递：
 
+### 失败关闭的完成契约
+
+新任务可声明 `--completion-contract implementation|verification|review|operations`（工具和仪表盘 API 使用 `completion_contract`）。现有任务保持 `NULL`，继续使用旧版完成行为。契约任务要求 `metadata.outcome` 为 `PASS`、`REVISE`、`BLOCKED` 或 `FAILED`。实施、验证和运维任务只有在结果为 `PASS` 且包含测试或验收证据时才能完成；实施任务还必须提供 40 位 `commit_sha`，或明确获准的 `no_change_proof`。审查任务有结构化发现时可以用 `REVISE` 结束。
+
+“REVISE”“未解决”“仅审查”或“未修改文件”等矛盾交接不能关闭实施/验证任务。内核会保持任务、活动运行和租约不变，并为每次被拒绝的调用写入一个带有界原因代码的 `completion_rejected` 事件，同时要求 worker 继续工作，或在运行预算达到 75% 前建立一次有界续接。拒绝不会产生 `completed`、`control_complete` 或 gateway 完成通知；终端控制只使用已验证的结构化结果。
+
 - `summary`（工具参数）/ `--summary`（CLI）—— 人类交接；放在运行上；下游子任务在其 `build_worker_context` 中看到它。
 - `metadata`（工具参数）/ `--metadata`（CLI）—— 运行上的自由格式 JSON 字典；子任务看到它与摘要一起序列化。
 - `result`（工具参数）/ `--result`（CLI）—— 放在任务行上的简短日志行（遗留字段，保留向后兼容）。

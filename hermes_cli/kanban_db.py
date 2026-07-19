@@ -3082,6 +3082,10 @@ def create_task(
     resources: Optional[Iterable[Any]] = None,
     delivery_origin: Optional[dict[str, Any]] = None,
     delivery_required: Optional[bool] = None,
+    delivery_mode: str = "inline",
+    delivery_owner: bool = False,
+    expected_artifacts: Optional[Iterable[str]] = None,
+    delivery_sla_seconds: int = 300,
     closure_root_id: Optional[str] = None,
     closure_owner: bool = False,
 ) -> str:
@@ -3115,6 +3119,29 @@ def create_task(
         raise ValueError(
             f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}"
         )
+    delivery_mode = str(delivery_mode or "inline").strip().lower()
+    valid_delivery_modes = {
+        "inline", "attachment", "inline_and_attachment", "summary_with_link",
+    }
+    if delivery_mode not in valid_delivery_modes:
+        raise ValueError(f"delivery_mode must be one of {sorted(valid_delivery_modes)}")
+    try:
+        delivery_sla_seconds = int(delivery_sla_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("delivery_sla_seconds must be an integer") from exc
+    if not 30 <= delivery_sla_seconds <= 3600:
+        raise ValueError("delivery_sla_seconds must be between 30 and 3600")
+    expected_artifacts = tuple(
+        str(item).strip()
+        for item in (expected_artifacts or ())
+        if str(item).strip()
+    )
+    invalid_expected = [
+        item for item in expected_artifacts
+        if not Path(item).expanduser().is_absolute()
+    ]
+    if invalid_expected:
+        raise ValueError("expected_artifacts must contain absolute paths")
     if completion_contract is not None:
         completion_contract = str(completion_contract).strip().lower() or None
     if completion_contract not in VALID_COMPLETION_CONTRACTS | {None}:
@@ -3274,7 +3301,32 @@ def create_task(
             (idempotency_key,),
         ).fetchone()
         if row:
-            return row["id"]
+            existing_id = str(row["id"])
+            try:
+                from hermes_cli import kanban_closure as _closure
+
+                existing = get_task(conn, existing_id)
+                board_slug = board if board else get_current_board()
+                _closure.register_task(
+                    task_id=existing_id,
+                    board=board_slug,
+                    parents=parents,
+                    destination=resolved_origin,
+                    delivery_required=bool(delivery_required),
+                    delivery_mode=delivery_mode,
+                    delivery_owner=bool(delivery_owner or closure_owner),
+                    expected_artifacts=expected_artifacts,
+                    assignee=existing.assignee if existing else assignee,
+                    workspace_path=existing.workspace_path if existing else workspace_path,
+                    log_path=str(worker_log_path(existing_id, board=board_slug)),
+                    sla_seconds=delivery_sla_seconds,
+                )
+            except Exception as exc:
+                if delivery_required:
+                    raise RuntimeError(
+                        f"existing task {existing_id} has no durable closure manifest: {exc}"
+                    ) from exc
+            return existing_id
 
     now = int(time.time())
 
@@ -3501,6 +3553,52 @@ def create_task(
                         ] or None,
                     },
                 )
+            # Persist the closure/delivery contract outside SQLite only after
+            # the task row commits.  This state is deliberately independent of
+            # kanban.db so a later read/integrity failure cannot strand a
+            # verified result.  Child tasks inherit the parent's manifest and
+            # remain notification-suppressed unless explicitly made the final
+            # delivery owner (closure_owner implies that transfer).
+            try:
+                from hermes_cli import kanban_closure as _closure
+
+                board_slug = board if board else get_current_board()
+                _closure.register_task(
+                    task_id=task_id,
+                    board=board_slug,
+                    parents=parents,
+                    destination=resolved_origin,
+                    delivery_required=bool(delivery_required),
+                    delivery_mode=delivery_mode,
+                    delivery_owner=bool(delivery_owner or closure_owner),
+                    expected_artifacts=expected_artifacts,
+                    assignee=assignee,
+                    workspace_path=candidate_workspace_path,
+                    log_path=str(worker_log_path(task_id, board=board_slug)),
+                    sla_seconds=delivery_sla_seconds,
+                )
+            except Exception as exc:
+                if delivery_required:
+                    # Fail closed without deleting a committed task or inviting
+                    # a duplicate retry.  The task id is preserved in the
+                    # error, while dispatcher eligibility is removed.
+                    with write_txn(conn):
+                        conn.execute(
+                            "UPDATE tasks SET status='blocked', block_reason=?, "
+                            "block_kind='capability' WHERE id=?",
+                            (f"closure manifest unavailable: {str(exc)[:300]}", task_id),
+                        )
+                        _append_event(
+                            conn,
+                            task_id,
+                            "closure_manifest_failed",
+                            {"error": str(exc)[:500]},
+                        )
+                    raise RuntimeError(
+                        f"task {task_id} was created but blocked because its external "
+                        f"closure manifest could not be persisted: {exc}"
+                    ) from exc
+                _log.warning("kanban closure manifest registration skipped for %s: %s", task_id, exc)
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:
@@ -5365,6 +5463,27 @@ def complete_task(
                     size=path.stat().st_size,
                     created_at=now,
                 )
+        # A manifested graph cannot commit terminal control unless its handoff
+        # is already durable outside SQLite. This runs after scratch artifacts
+        # have been copied to stable attachment paths but before the DB commit;
+        # a manifest write failure therefore rolls this transaction back and
+        # preserves the worker workspace for retry/recovery.
+        try:
+            from hermes_cli import kanban_closure as _closure
+
+            if _closure.manifest_for_task(task_id) is not None:
+                _closure.record_task_result(
+                    task_id,
+                    summary=summary,
+                    result=result,
+                    artifacts=(metadata or {}).get("artifacts")
+                    if isinstance(metadata, dict) else None,
+                    metadata=metadata,
+                )
+        except Exception as exc:
+            raise RuntimeError(
+                f"durable closure checkpoint failed for {task_id}: {exc}"
+            ) from exc
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -5444,6 +5563,22 @@ def complete_task(
     _clear_failure_counter(conn, task_id)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
+    # Mark the already-checkpointed handoff verified before scratch cleanup.
+    # Tool callers also perform a pre-DB reported checkpoint, which remains
+    # available if opening/reading kanban.db fails before this function runs.
+    try:
+        from hermes_cli import kanban_closure as _closure
+
+        # A swarm root is a topology checkpoint, not the terminal result. Its
+        # final synthesizer is registered as the delivery owner immediately
+        # after graph construction.
+        if not (
+            isinstance(metadata, dict)
+            and metadata.get("kind") == "kanban_swarm_v1"
+        ):
+            _closure.mark_task_verified(task_id)
+    except Exception as exc:
+        _log.warning("kanban closure verification checkpoint failed for %s: %s", task_id, exc)
     # Clean up the scratch workspace and any stale tmux session for the worker.
     _cleanup_workspace(conn, task_id)
     _done_task = get_task(conn, task_id)

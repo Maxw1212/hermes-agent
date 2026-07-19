@@ -381,6 +381,20 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         default=None,
         help="Fail-closed semantic completion contract for this card.",
     )
+    p_create.add_argument(
+        "--delivery-mode",
+        choices=("inline", "attachment", "inline_and_attachment", "summary_with_link"),
+        default="inline",
+        help="Terminal delivery contract (default: inline; inline never auto-attaches files).",
+    )
+    p_create.add_argument(
+        "--delivery-owner", action="store_true",
+        help="Make this card the graph's sole terminal delivery owner.",
+    )
+    p_create.add_argument(
+        "--expected-artifact", action="append", default=[],
+        help="Absolute recovery artifact path (repeatable).",
+    )
     p_create.add_argument("--initial-status",
                           choices=sorted(kb.VALID_INITIAL_STATUSES),
                           default="running",
@@ -408,6 +422,16 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_swarm.add_argument("--priority", type=int, default=0, help="Priority tiebreaker")
     p_swarm.add_argument("--created-by", default=None, help="Creator/anchor profile")
     p_swarm.add_argument("--idempotency-key", default=None, help="Dedup key for the root card")
+    p_swarm.add_argument(
+        "--delivery-mode",
+        choices=("inline", "attachment", "inline_and_attachment", "summary_with_link"),
+        default="inline",
+        help="Final synthesizer delivery contract (default: inline).",
+    )
+    p_swarm.add_argument(
+        "--expected-artifact", action="append", default=[],
+        help="Absolute recovery artifact path (repeatable).",
+    )
     p_swarm.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # --- list ---
@@ -1397,6 +1421,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
             initial_status=getattr(args, "initial_status", "running"),
+            delivery_mode=getattr(args, "delivery_mode", "inline"),
+            delivery_owner=bool(getattr(args, "delivery_owner", False)),
+            expected_artifacts=getattr(args, "expected_artifact", None) or None,
         )
         task = kb.get_task(conn, task_id)
         payload = _task_to_dict(task, conn) if getattr(args, "json", False) else None
@@ -1439,6 +1466,8 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             created_by=args.created_by or _profile_author(),
             priority=args.priority,
             idempotency_key=getattr(args, "idempotency_key", None),
+            delivery_mode=getattr(args, "delivery_mode", "inline"),
+            expected_artifacts=getattr(args, "expected_artifact", None) or None,
         )
     if getattr(args, "json", False):
         print(json.dumps(created.as_dict(), indent=2, ensure_ascii=False))
@@ -2094,6 +2123,19 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
     failed: list[str] = []
+    try:
+        from hermes_cli import kanban_closure as _closure
+
+        for tid in ids:
+            _closure.record_task_result(
+                tid,
+                summary=summary,
+                result=args.result,
+                artifacts=(metadata or {}).get("artifacts"),
+                metadata=metadata,
+            )
+    except Exception as exc:
+        print(f"kanban: closure handoff checkpoint warning: {exc}", file=sys.stderr)
     with kb.connect_closing() as conn:
         for tid in ids:
             if not kb.complete_task(
@@ -2106,6 +2148,15 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 failed.append(tid)
                 print(f"cannot complete {tid} (unknown id or terminal state)", file=sys.stderr)
             else:
+                try:
+                    from hermes_cli import kanban_closure as _closure_after
+
+                    _closure_after.mark_task_verified(tid)
+                except Exception as exc:
+                    print(
+                        f"kanban: closure verification checkpoint warning for {tid}: {exc}",
+                        file=sys.stderr,
+                    )
                 print(f"Completed {tid}")
     return 0 if not failed else 1
 

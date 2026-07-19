@@ -90,6 +90,8 @@ def create_swarm(
     workspace_path: Optional[str] = None,
     priority: int = 0,
     idempotency_key: Optional[str] = None,
+    delivery_mode: str = "inline",
+    expected_artifacts: Optional[Iterable[str]] = None,
 ) -> SwarmCreated:
     """Create a durable Kanban swarm graph.
 
@@ -124,6 +126,8 @@ def create_swarm(
         idempotency_key=idempotency_key,
         workspace_kind=workspace_kind,
         workspace_path=workspace_path,
+        delivery_mode=delivery_mode,
+        expected_artifacts=expected_artifacts,
     )
 
     # If idempotency returned an existing non-archived root, do not duplicate the
@@ -209,6 +213,9 @@ def create_swarm(
         workspace_kind=workspace_kind,
         workspace_path=workspace_path,
         skills=["humanizer"],
+        delivery_owner=True,
+        delivery_mode=delivery_mode,
+        expected_artifacts=expected_artifacts,
     )
 
     created = SwarmCreated(root, worker_ids, verifier, synthesizer)

@@ -634,6 +634,23 @@ def _handle_complete(args: dict, **kw) -> str:
             f"metadata must be an object/dict, got {type(metadata).__name__}"
         )
     metadata = _stamp_worker_session_metadata(tid, metadata)
+    # Checkpoint the handoff before touching SQLite again.  If the board has
+    # become unreadable since artifact creation, the front-door recovery
+    # watcher can still locate the result, workspace, and logs.  This does not
+    # mark the result verified; the completion kernel does that below only
+    # after all semantic and artifact-preservation gates pass.
+    try:
+        from hermes_cli import kanban_closure as _closure
+
+        _closure.record_task_result(
+            tid,
+            summary=summary,
+            result=result,
+            artifacts=artifacts,
+            metadata=metadata,
+        )
+    except Exception:
+        logger.exception("kanban closure handoff checkpoint failed for %s", tid)
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -716,6 +733,21 @@ def _handle_complete(args: dict, **kw) -> str:
                 return tool_error(
                     f"could not complete {tid} (unknown id or already terminal)"
                 )
+            try:
+                # Re-checkpoint because complete_task may have rewritten scratch
+                # artifact paths to durable task attachments before cleanup.
+                from hermes_cli import kanban_closure as _closure_after
+
+                _closure_after.record_task_result(
+                    tid,
+                    summary=summary,
+                    result=result,
+                    artifacts=(metadata or {}).get("artifacts") or artifacts,
+                    metadata=metadata,
+                )
+                _closure_after.mark_task_verified(tid)
+            except Exception:
+                logger.exception("kanban closure verification checkpoint failed for %s", tid)
             run = kb.latest_run(conn, tid)
             return _ok(task_id=tid, run_id=run.id if run else None)
         finally:
@@ -1239,6 +1271,15 @@ def _handle_create(args: dict, **kw) -> str:
         return tool_error(goal_bool_error)
     goal_max_turns = args.get("goal_max_turns")
     completion_contract = args.get("completion_contract")
+    delivery_mode = args.get("delivery_mode") or "inline"
+    delivery_owner, delivery_owner_error = _parse_bool_arg(args, "delivery_owner")
+    if delivery_owner_error:
+        return tool_error(delivery_owner_error)
+    expected_artifacts = args.get("expected_artifacts") or []
+    if isinstance(expected_artifacts, str):
+        expected_artifacts = [expected_artifacts]
+    if not isinstance(expected_artifacts, (list, tuple)):
+        return tool_error("expected_artifacts must be a list of absolute paths")
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
@@ -1289,6 +1330,9 @@ def _handle_create(args: dict, **kw) -> str:
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
                 resources=resources,
+                delivery_mode=str(delivery_mode),
+                delivery_owner=delivery_owner,
+                expected_artifacts=expected_artifacts,
             )
             new_task = kb.get_task(conn, new_tid)
             subscribed = _maybe_auto_subscribe(conn, new_tid)
@@ -1578,10 +1622,9 @@ KANBAN_COMPLETE_SCHEMA = {
         "references are caught before they leak into downstream "
         "automation. If you produced deliverable files (charts, PDFs, "
         "spreadsheets, generated images), list their absolute paths "
-        "in ``artifacts`` — the gateway notifier will upload them as "
-        "native attachments to the human who subscribed to the task, "
-        "so the deliverable lands in their chat alongside the summary "
-        "instead of being a path they have to fetch by hand."
+        "in ``artifacts`` so they are preserved and available to the graph's "
+        "explicit delivery contract. inline (the default) renders supported "
+        "text artifacts in the message and forbids automatic attachments."
     ),
     "parameters": {
         "type": "object",
@@ -1642,11 +1685,9 @@ KANBAN_COMPLETE_SCHEMA = {
                     "files you produced during this run — generated "
                     "charts, PDFs, spreadsheets, images, archives. "
                     "Examples: [\"/tmp/q3-revenue.png\", "
-                    "\"/tmp/report.pdf\"]. The gateway notifier "
-                    "uploads each path as a native attachment to the "
-                    "subscribed chat (images embed inline, everything "
-                    "else uploads as a file) so the deliverable "
-                    "lands with the completion notification. Skip "
+                    "\"/tmp/report.pdf\"]. The graph's delivery_mode controls "
+                    "presentation: inline never uploads; attachment uploads; "
+                    "inline_and_attachment does both. Skip "
                     "intermediate scratch files and references that "
                     "are not the deliverable. The path must exist "
                     "on disk at completion. Files inside a managed scratch "
@@ -2062,6 +2103,30 @@ KANBAN_CREATE_SCHEMA = {
                     "Optional fail-closed semantic completion contract. Legacy "
                     "cards omit it; new implementation and verification work "
                     "should set it."
+                ),
+            },
+            "delivery_mode": {
+                "type": "string",
+                "enum": ["inline", "attachment", "inline_and_attachment", "summary_with_link"],
+                "description": (
+                    "Terminal delivery contract inherited by this graph. inline forbids "
+                    "automatic attachments; attachment sends files; inline_and_attachment "
+                    "does both; summary_with_link requires metadata.artifact_links."
+                ),
+            },
+            "delivery_owner": {
+                "type": "boolean",
+                "description": (
+                    "Make this task the graph's sole terminal delivery owner. Use only "
+                    "for the final synthesizer; child terminal delivery stays suppressed."
+                ),
+            },
+            "expected_artifacts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Absolute paths the board-independent recovery watcher should inspect "
+                    "if Kanban becomes unreadable."
                 ),
             },
             "board": _board_schema_prop(),

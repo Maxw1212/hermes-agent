@@ -8,7 +8,7 @@ description: "Durable SQLite-backed task board for coordinating multiple Hermes 
 
 > **Want a walkthrough?** Read the [Kanban tutorial](./kanban-tutorial) — four user stories (solo dev, fleet farming, role pipeline with retry, circuit breaker) with dashboard screenshots of each. This page is the reference; the tutorial is the narrative.
 
-Hermes Kanban is a durable task board, shared across all your Hermes profiles, that lets multiple named agents collaborate on work without fragile in-process subagent swarms. Every task is a row in `~/.hermes/kanban.db`; every handoff is a row anyone can read and write; every worker is a full OS process with its own identity.
+Hermes Kanban is a durable task board, shared across all your Hermes profiles, that lets multiple named agents collaborate on work without fragile in-process subagent swarms. Every task is a row in `~/.hermes/kanban.db`; every worker is a full OS process with its own identity. Delivery-required graphs also have an atomic closure manifest under `~/.hermes/kanban/closure-manifests/`, so a verified handoff can still reach its exact origin if the board becomes unreadable.
 
 ### Two surfaces: the model talks through tools, you talk through the CLI
 
@@ -814,7 +814,7 @@ This is the whole point of the separation:
 
 ### Auto-subscribe on `/kanban create` (gateway only)
 
-When you create a task from the gateway with `/kanban create "…"`, the originating chat (platform + chat id + thread id) is automatically subscribed to that task's terminal events (`completed`, `blocked`, `gave_up`, `crashed`, `timed_out`). You'll get one message back per terminal event — including the first line of the worker's result summary on `completed` — without having to poll or remember the task id.
+When you create a task from the gateway with `/kanban create "…"`, the originating chat (platform + chat id + thread id) is persisted as the graph's exact destination. Raw worker stops and child completions are consumed silently. The graph's single delivery owner returns one verified final result (or one genuine needs-human decision), without requiring you to poll or remember the task id.
 
 ```
 you> /kanban create "transcribe today's podcast" --assignee transcriber
@@ -882,7 +882,18 @@ Remote work that can outlive its local SSH client must register a durable `kanba
 
 ## Gateway notifications
 
-When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. Raw stop/retry events are consumed silently. The background notifier delivers exactly one final control decision in the original chat/thread: `control_complete` after verified completion, or `control_needs_max` when human action is required. Agent-remediable retries do not generate intermediate failure spam.
+When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is persisted as the exact destination. Raw stop/retry events and child completions are consumed silently. The graph's external closure manifest records its task IDs, expected artifact/workspace/log paths, single front-door delivery owner, five-minute verified-result SLA, and route-bound acknowledgement independently of `kanban.db`.
+
+The delivery owner uses one explicit contract:
+
+- `inline` (default) — sends the verified result in the message and **never** auto-uploads artifacts.
+- `attachment` — sends a short completion summary and uploads declared artifacts.
+- `inline_and_attachment` — sends the inline result and uploads declared artifacts.
+- `summary_with_link` — sends a short summary plus `http(s)` links from `metadata.artifact_links`.
+
+Set this with `--delivery-mode` on `hermes kanban create` / `hermes kanban swarm`, or `delivery_mode` in `kanban_create`. A final child/synthesizer sets `--delivery-owner` / `delivery_owner: true`; all other child notifications stay suppressed. `--expected-artifact /absolute/path` (or `expected_artifacts`) gives recovery a durable fallback path.
+
+The gateway's independent closure watcher probes the board read-only. On the first read/integrity failure it stops depending on Kanban, reads the atomic manifest plus verified artifacts/logs/workspaces, and delivers through the exact destination. If no verified fallback exists, it permits one bounded direct specialist run (four-minute cap, no Kanban access) rather than recursively using Kanban to repair itself. Atomic acknowledgement claims make the normal and recovery paths idempotent.
 
 You can manage subscriptions explicitly from the CLI — useful when a script / cron job wants to notify a chat it didn't originate from:
 

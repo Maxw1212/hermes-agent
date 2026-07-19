@@ -7557,6 +7557,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Start background session expiry watcher to finalize expired sessions
         asyncio.create_task(self._session_expiry_watcher())
 
+        # Start the board-independent closure recovery/delivery owner before
+        # the legacy DB notifier. It persists acknowledgements outside
+        # kanban.db and enforces delivery contracts during board failure.
+        asyncio.create_task(self._kanban_closure_recovery_watcher())
+
         # Start background kanban notifier — delivers `completed`, `blocked`,
         # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.

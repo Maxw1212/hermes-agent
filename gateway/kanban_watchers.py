@@ -328,11 +328,41 @@ class GatewayKanbanWatchersMixin:
                     task = d["task"]
                     board_slug = d.get("board")
                     platform_str = (sub["platform"] or "").lower()
+                    # External closure manifests have one terminal delivery
+                    # owner: the board-independent recovery watcher below.
+                    # Consume DB control_complete events silently so the legacy
+                    # notifier cannot race it or auto-upload a child artifact.
+                    try:
+                        from hermes_cli import kanban_closure as _closure
+
+                        closure_manifest = await asyncio.to_thread(
+                            _closure.manifest_for_task, sub["task_id"]
+                        )
+                    except Exception:
+                        closure_manifest = None
                     events = [
                         ev for ev in d["events"]
                         if ev.kind != "control_needs_max"
                         or _matches_persisted_delivery_origin(task, sub)
                     ]
+                    if closure_manifest is not None:
+                        # A control_complete event proves that the external
+                        # handoff passed DB-side terminal control. Re-assert
+                        # verification before suppressing the legacy sender so
+                        # a transient post-commit file-write failure cannot
+                        # strand a healthy-board delivery.
+                        if any(ev.kind == "control_complete" for ev in events):
+                            try:
+                                await asyncio.to_thread(
+                                    _closure.mark_task_verified, task.id
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "kanban notifier: closure verification repair failed for %s: %s",
+                                    task.id,
+                                    exc,
+                                )
+                        events = [ev for ev in events if ev.kind != "control_complete"]
                     if not events:
                         # A NEEDS_MAX event may be visible to legacy/home
                         # subscriptions, but only the task's persisted exact
@@ -710,6 +740,7 @@ class GatewayKanbanWatchersMixin:
         metadata: dict,
         event_payload: Optional[dict],
         task,
+        strict: bool = False,
     ) -> None:
         """Upload artifact files referenced by a completed kanban task.
 
@@ -766,11 +797,17 @@ class GatewayKanbanWatchersMixin:
                 _add(p)
 
         if not candidates:
+            if strict:
+                raise RuntimeError("attachment contract has no deliverable artifact")
             return
 
         from gateway.platforms.base import BasePlatformAdapter
         candidates = BasePlatformAdapter.filter_local_delivery_paths(candidates)
         if not candidates:
+            if strict:
+                raise RuntimeError(
+                    "attachment contract artifacts were rejected by delivery policy"
+                )
             return
 
         _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -793,6 +830,8 @@ class GatewayKanbanWatchersMixin:
                 logger.warning(
                     "kanban notifier: image batch upload failed: %s", exc,
                 )
+                if strict:
+                    raise
 
         for path in other_paths:
             ext = _Path(path).suffix.lower()
@@ -810,6 +849,206 @@ class GatewayKanbanWatchersMixin:
                     "kanban notifier: artifact upload (%s) failed: %s",
                     path, exc,
                 )
+                if strict:
+                    raise
+
+    async def _kanban_closure_send(self, claim: dict[str, Any]) -> None:
+        """Deliver one externally claimed closure to its exact route."""
+        from gateway.config import Platform as _Platform
+        from hermes_cli import kanban_closure as _closure
+
+        destination = claim["destination"]
+        platform = _Platform(str(destination["platform"]).lower())
+        adapter = self._authorization_adapter(
+            platform, destination.get("notifier_profile") or None
+        )
+        if adapter is None:
+            raise RuntimeError(
+                f"closure adapter unavailable for {destination['platform']}"
+            )
+        metadata: dict[str, Any] = {}
+        if destination.get("thread_id"):
+            metadata["thread_id"] = destination["thread_id"]
+        message, artifact_paths = _closure.render_delivery(claim)
+        await adapter.send(destination["chat_id"], message, metadata=metadata)
+        if artifact_paths:
+            await self._deliver_kanban_artifacts(
+                adapter=adapter,
+                chat_id=destination["chat_id"],
+                metadata=metadata,
+                event_payload={"artifacts": artifact_paths},
+                task=None,
+                strict=True,
+            )
+
+    async def _kanban_direct_specialist_failover(self, request: dict[str, Any]) -> None:
+        """Run one board-independent specialist with a hard four-minute cap."""
+        from hermes_cli import kanban_closure as _closure
+        from hermes_cli import kanban_db as _kb
+
+        evidence = [
+            *(request.get("expected_artifacts") or []),
+            request.get("workspace_path") or "",
+            request.get("log_path") or "",
+        ]
+        evidence_text = "\n".join(f"- {item}" for item in evidence if item) or "- none recorded"
+        prompt = (
+            "Kanban is unhealthy. Execute a bounded direct recovery as the assigned "
+            "specialist without reading or writing Kanban. Inspect the listed artifact, "
+            "workspace, and log fallbacks first; synthesize the verified result if they "
+            "already contain it. Do not expose secrets. Do not create child tasks. Use "
+            "hermes-mini for any heavy build/test work. Return only the concise final "
+            "user-facing result inline.\n\nRecovery evidence:\n" + evidence_text
+        )
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("HERMES_KANBAN_"):
+                env.pop(key, None)
+        # Fail closed even if the direct specialist disregards the prompt and
+        # invokes a Kanban tool: it sees a non-database device, never the live
+        # board being recovered.
+        env["HERMES_KANBAN_DB"] = "/dev/null"
+        env["HERMES_SESSION_SOURCE"] = "kanban-direct-failover"
+        env.pop("HERMES_TUI", None)
+        command = [
+            *_kb._resolve_hermes_argv(),
+            "-p", request.get("assignee") or "default",
+            "--cli",
+            "chat", "-q", prompt,
+        ]
+        process = None
+        workspace = request.get("workspace_path") or ""
+        direct_cwd = workspace if workspace and os.path.isdir(workspace) else None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=direct_cwd,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=240)
+            output = stdout.decode("utf-8", "replace").strip()
+            if process.returncode != 0 or not output:
+                detail = stderr.decode("utf-8", "replace").strip()[-1000:]
+                raise RuntimeError(
+                    f"direct specialist exited {process.returncode}: {detail}"
+                )
+            await asyncio.to_thread(
+                _closure.finish_direct_failover,
+                request["graph_id"],
+                output=output,
+                error=None,
+            )
+        except Exception as exc:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            await asyncio.to_thread(
+                _closure.finish_direct_failover,
+                request["graph_id"],
+                output=None,
+                error=str(exc),
+            )
+            logger.warning("kanban direct specialist failover failed: %s", exc)
+
+    async def _kanban_closure_recovery_watcher(self, interval: float = 5.0) -> None:
+        """Deliver verified manifests without depending on kanban.db.
+
+        This front-door loop is the sole terminal sender for manifested graphs.
+        It probes boards read-only, immediately switches to artifact/log/workspace
+        recovery on read/integrity failure, and owns the five-minute SLA.
+        """
+        from urllib.parse import quote
+        from hermes_cli import kanban_closure as _closure
+        from hermes_cli import kanban_db as _kb
+
+        await asyncio.sleep(5)
+        while self._running:
+            try:
+                manifests = await asyncio.to_thread(_closure.list_manifests)
+                board_health: dict[str, tuple[bool, Optional[str]]] = {}
+                for manifest in manifests:
+                    board = str(manifest.get("board") or _kb.DEFAULT_BOARD)
+                    if board in board_health:
+                        continue
+                    path = _kb.kanban_db_path(board).expanduser().resolve()
+
+                    def _probe_board(db_path: Path = path) -> None:
+                        uri = f"file:{quote(str(db_path))}?mode=ro"
+                        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                        try:
+                            row = conn.execute("PRAGMA quick_check").fetchone()
+                            if not row or str(row[0]).lower() != "ok":
+                                raise sqlite3.DatabaseError(str(row[0] if row else "no quick_check result"))
+                        finally:
+                            conn.close()
+
+                    try:
+                        await asyncio.to_thread(_probe_board)
+                        board_health[board] = (True, None)
+                    except Exception as exc:
+                        board_health[board] = (False, str(exc))
+                        logger.warning(
+                            "kanban closure recovery: board %s unreadable; using external fallbacks: %s",
+                            board, exc,
+                        )
+                for manifest in manifests:
+                    healthy, error = board_health.get(
+                        str(manifest.get("board") or _kb.DEFAULT_BOARD), (False, "board not found")
+                    )
+                    await asyncio.to_thread(
+                        _closure.set_board_health,
+                        manifest["graph_id"],
+                        healthy=healthy,
+                        error=error,
+                    )
+                claims: list[dict[str, Any]] = []
+                for manifest in manifests:
+                    board = str(manifest.get("board") or _kb.DEFAULT_BOARD)
+                    healthy = board_health.get(board, (False, None))[0]
+                    claim = await asyncio.to_thread(
+                        _closure.claim_delivery_for_task,
+                        str(manifest["delivery"]["owner_task_id"]),
+                        board_unhealthy=not healthy,
+                    )
+                    if claim is not None:
+                        claims.append(claim)
+                for claim in claims:
+                    try:
+                        await self._kanban_closure_send(claim)
+                    except Exception as exc:
+                        await asyncio.to_thread(
+                            _closure.acknowledge_delivery,
+                            claim["graph_id"], claim["claim_token"],
+                            delivered=False, error=str(exc),
+                        )
+                        logger.warning("kanban closure delivery failed: %s", exc)
+                    else:
+                        await asyncio.to_thread(
+                            _closure.acknowledge_delivery,
+                            claim["graph_id"], claim["claim_token"],
+                            delivered=True,
+                        )
+                # One direct specialist at a time, one attempt per graph. This
+                # is intentionally bounded and only runs while that graph's
+                # board is unreadable and no verified fallback exists.
+                for manifest in manifests:
+                    board = str(manifest.get("board") or _kb.DEFAULT_BOARD)
+                    if board_health.get(board, (False, None))[0]:
+                        continue
+                    request = await asyncio.to_thread(
+                        _closure.claim_direct_failover, manifest["graph_id"]
+                    )
+                    if request:
+                        await self._kanban_direct_specialist_failover(request)
+                        break
+            except Exception as exc:
+                logger.warning("kanban closure recovery tick failed: %s", exc)
+            for _ in range(int(max(1, interval))):
+                if not self._running:
+                    return
+                await asyncio.sleep(1)
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.

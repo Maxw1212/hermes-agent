@@ -308,15 +308,8 @@ class FailOnceAdapter(RecordingAdapter):
         await super().send(chat_id, text, metadata=metadata)
 
 
-def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monkeypatch):
-    """Disposable parent→child acceptance for the incident's exact topic.
-
-    The child models an agent-created continuation.  This one path proves the
-    inherited destination, retryable adapter failure, single successful send,
-    post-success acknowledgement, and absence of the old synthetic-wake
-    duplicate. The external fallback is verified independently because it is a
-    host-owned watchdog outside this repository.
-    """
+def test_exact_telegram_topic_child_terminal_delivery_is_suppressed(tmp_path, monkeypatch):
+    """A manifested child cannot deliver or auto-attach to the exact topic."""
     db_path = tmp_path / "exact-topic.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
@@ -346,32 +339,20 @@ def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monke
         assert child.delivery_platform == "telegram"
         assert child.delivery_chat_id == "1899553625"
         assert child.delivery_thread_id == "839"
-        # Complete the dependency without emitting a terminal-control decision
-        # for it; this acceptance is scoped to the inherited child delivery.
         conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
         kb.recompute_ready(conn)
-        kb.complete_task(conn, tid, summary="verified synthesis")
+        kb.complete_task(conn, tid, summary="verified child artifact")
         result = kb.terminal_control_tick(conn)
         assert result.completed == [tid]
-        source_event = conn.execute(
-            "SELECT id FROM task_events WHERE task_id=? AND kind='control_complete'",
-            (tid,),
-        ).fetchone()["id"]
     finally:
         conn.close()
 
     adapter = FailOnceAdapter()
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
-    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
-    successful = [item for item in adapter.sent if not item.get("failed")]
-    assert len(successful) == 1
-    assert successful[0]["chat_id"] == "1899553625"
-    assert successful[0]["metadata"] == {"thread_id": "839"}
-    assert successful[0]["text"].startswith("✅ COMPLETE")
+    assert adapter.sent == []
     assert adapter.handled == []
-
     conn = kb.connect()
     try:
         acknowledgements = conn.execute(
@@ -386,9 +367,8 @@ def test_exact_telegram_topic_failure_retries_once_and_acks_once(tmp_path, monke
         ).fetchall()
     finally:
         conn.close()
-    assert len(acknowledgements) == 1
-    assert __import__("json").loads(acknowledgements[0]["payload"])["event_id"] == source_event
-    assert len(failures) == 1
+    assert acknowledgements == []
+    assert failures == []
 
 
 def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):

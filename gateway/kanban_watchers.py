@@ -1177,9 +1177,21 @@ class GatewayKanbanWatchersMixin:
                     await asyncio.to_thread(_auto_decompose_tick, _ad_per_tick)
                 results = await asyncio.to_thread(_tick_once)
                 any_spawned = False
+                admission_summary: list[str] = []
                 for slug, res in (results or []):
+                    if res is None:
+                        continue
+                    for item in getattr(res, "admission_waiters", []) or []:
+                        admission_summary.append(
+                            f"{slug}:{item.get('task_id')}={item.get('reason')}"
+                        )
+                    for item in getattr(res, "admission_errors", []) or []:
+                        admission_summary.append(
+                            f"{slug}:{item.get('task_id')}={item.get('reason')}"
+                        )
                     if res is not None and (
                         getattr(res, "spawned", None)
+                        or getattr(res, "admission_errors", None)
                         or getattr(res, "control_completed", None)
                         or getattr(res, "control_remediations_created", None)
                         or getattr(res, "control_remediations_reused", None)
@@ -1192,7 +1204,7 @@ class GatewayKanbanWatchersMixin:
                         logger.info(
                             "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
                             "crashed=%d timed_out=%d promoted=%d auto_blocked=%d "
-                            "verified=%d remediations=%d needs_max=%d",
+                            "verified=%d remediations=%d needs_max=%d admission_errors=%d",
                             slug,
                             len(res.spawned),
                             res.reclaimed,
@@ -1203,6 +1215,7 @@ class GatewayKanbanWatchersMixin:
                             len(res.control_completed),
                             len(res.control_remediations_created) + len(res.control_remediations_reused),
                             len(res.control_needs_max),
+                            len(getattr(res, "admission_errors", []) or []),
                         )
                 # Health telemetry (aggregate across boards)
                 ready_pending = await asyncio.to_thread(_ready_nonempty)
@@ -1217,8 +1230,9 @@ class GatewayKanbanWatchersMixin:
                             "kanban dispatcher stuck: ready queue non-empty for "
                             "%d consecutive ticks but 0 workers spawned. Check "
                             "profile health (venv, PATH, credentials) and "
-                            "`hermes kanban list --status ready`.",
+                            "`hermes kanban list --status ready`. Admission: %s",
                             bad_ticks,
+                            ", ".join(admission_summary[:12]) or "no classified reason",
                         )
                         last_warn_at = now
             except asyncio.CancelledError:

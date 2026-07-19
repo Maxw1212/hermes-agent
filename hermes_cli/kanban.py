@@ -2386,6 +2386,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
             ],
+            "admission_waiters": res.admission_waiters,
+            "admission_errors": res.admission_errors,
             "auto_assigned_default": res.auto_assigned_default,
         }, indent=2))
         return 0
@@ -2427,6 +2429,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
+    for item in res.admission_waiters:
+        print(f"Deferred ({item['reason']}): {item['task_id']}")
+    for item in res.admission_errors:
+        print(f"Admission error ({item['reason']}): {item['task_id']}")
     return 0
 
 

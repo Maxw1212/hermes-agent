@@ -7274,14 +7274,13 @@ class DispatchResult:
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
+    """Tasks deferred because their assignee reached its per-profile cap."""
     resource_waiters: list[dict] = field(default_factory=list)
-    """Tasks deferred this tick because their assignee is already at
-    ``kanban.max_in_progress_per_profile`` (#21582). Each entry is
-    ``(task_id, assignee, current_running_count)``. NOT an
-    operator-actionable failure — the task will be picked up on a
-    subsequent tick when the assignee has capacity. Separate bucket so
-    telemetry / dashboards can show "this profile is busy" vs
-    "task is genuinely stuck"."""
+    """Tasks deferred by resource conflicts or an active lease."""
+    admission_waiters: list[dict] = field(default_factory=list)
+    """Ready tasks explicitly deferred by a board-wide admission cap."""
+    admission_errors: list[dict] = field(default_factory=list)
+    """Ready tasks whose claim/workspace/spawn admission failed this tick."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -10227,6 +10226,10 @@ def _dispatch_once_locked(
             "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
         ).fetchone()[0]
         if in_progress >= max_in_progress:
+            result.admission_waiters.extend(
+                {"task_id": row["id"], "reason": "max_in_progress"}
+                for row in ready_rows
+            )
             return result
         # Only spawn enough to reach the cap, respecting max_spawn too.
         remaining = max_in_progress - in_progress
@@ -10271,7 +10274,10 @@ def _dispatch_once_locked(
             _default_assignee_resolved = True
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
-            break
+            result.admission_waiters.append(
+                {"task_id": row["id"], "reason": "global_concurrency_cap"}
+            )
+            continue
         row_assignee = row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee: when the dispatcher hits an
@@ -10382,6 +10388,9 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(row["id"])
+            result.admission_errors.append(
+                {"task_id": row["id"], "reason": "workspace_configuration"}
+            )
             continue
         conflicts = resource_conflicts(conn, row["id"])
         if conflicts:
@@ -10392,6 +10401,7 @@ def _dispatch_once_locked(
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
+            spawned += 1
             # Increment per-profile counter even in dry_run so the cap
             # check sees the would-be spawn on subsequent iterations.
             # Without this, dry_run reports every task as spawnable and
@@ -10403,6 +10413,9 @@ def _dispatch_once_locked(
             continue
         claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
+            result.admission_errors.append(
+                {"task_id": row["id"], "reason": "claim_race"}
+            )
             continue
         try:
             resolved_branch_name = None
@@ -10417,6 +10430,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "workspace_resolution",
+                "error": str(exc)[:240],
+            })
             continue
         # Persisting a mutable path also atomically moves its inferred claim
         # and active lease. A newly discovered conflict therefore fails this
@@ -10432,6 +10449,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "workspace_persistence",
+                "error": str(exc)[:240],
+            })
             continue
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
@@ -10473,6 +10494,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "spawn_failure",
+                "error": str(exc)[:240],
+            })
 
     # ---- review column dispatch ----
     # Review tasks are tasks that a worker moved to 'review' after
@@ -10537,6 +10562,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "workspace_resolution",
+                "error": str(exc)[:240],
+            })
             continue
         try:
             set_workspace_path(conn, claimed.id, str(workspace))
@@ -10549,6 +10578,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "workspace_persistence",
+                "error": str(exc)[:240],
+            })
             continue
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         # Force-load the sdlc-review skill for review agents — it carries
@@ -10579,6 +10612,10 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+            result.admission_errors.append({
+                "task_id": claimed.id, "reason": "spawn_failure",
+                "error": str(exc)[:240],
+            })
     return result
 
 

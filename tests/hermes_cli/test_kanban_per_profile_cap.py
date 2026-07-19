@@ -165,3 +165,43 @@ def test_dispatch_result_has_skipped_per_profile_capped_field():
     r = DispatchResult()
     assert hasattr(r, "skipped_per_profile_capped")
     assert r.skipped_per_profile_capped == []
+
+
+def test_global_cap_accounts_for_every_ready_task(isolated_kanban_home_with_profiles):
+    kb = isolated_kanban_home_with_profiles
+    with kb.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        for i in range(3):
+            kb.create_task(conn, title=f"ready-{i}", assignee="alpha")
+        result = kb.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True, max_spawn=1)
+    spawned = {task_id for task_id, _who, _workspace in result.spawned}
+    waited = {item["task_id"] for item in result.admission_waiters}
+    assert len(spawned) == 1
+    assert len(waited) == 2
+    assert spawned.isdisjoint(waited)
+
+
+def test_workspace_resolution_failure_is_bucketed_and_auto_blocked(
+    isolated_kanban_home_with_profiles, monkeypatch,
+):
+    kb = isolated_kanban_home_with_profiles
+    monkeypatch.setattr(kb, "_workspace_claim_error", lambda *_args: None)
+    monkeypatch.setattr(
+        kb, "_resolve_worktree_workspace",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("missing worktree")),
+    )
+    with kb.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        task_id = kb.create_task(
+            conn, title="broken workspace", assignee="alpha",
+            workspace_kind="worktree", workspace_path="/tmp/missing-worktree",
+        )
+        result = kb.dispatch_once(conn, spawn_fn=_fake_spawn, failure_limit=1)
+        task = kb.get_task(conn, task_id)
+    assert result.admission_errors == [{
+        "task_id": task_id,
+        "reason": "workspace_resolution",
+        "error": "missing worktree",
+    }]
+    assert task is not None and task.status == "blocked"
+    assert task_id in result.auto_blocked

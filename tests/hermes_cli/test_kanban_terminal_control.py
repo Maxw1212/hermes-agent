@@ -96,6 +96,69 @@ def test_needs_max_is_restricted_and_does_not_create_continuation():
         assert kb.get_task(conn, task_id).status == "blocked"
 
 
+def test_source_event_2091_review_required_is_agent_remediable_and_reuses_verifier():
+    reason = (
+        "review-required: inspect commits b51c7e23e and bc065aaf4; "
+        "172/172 focused tests, 116/116 broader Kanban tests, and 54/54 API "
+        "tests pass, with clean worktree at bc065aaf4."
+    )
+    with kb.connect() as conn:
+        original = kb.create_task(
+            conn,
+            title="Enforce structured Kanban completion contracts",
+            assignee="platform-dev",
+        )
+        kb.block_task(conn, original, reason="review-required: verify implementation")
+        verifier = kb.terminal_control_tick(conn).remediations_created[0][1]
+        assert kb.claim_task(conn, verifier)
+        verifier_task = kb.get_task(conn, verifier)
+        assert verifier_task is not None and verifier_task.current_run_id is not None
+        assert kb.block_task(
+            conn,
+            verifier,
+            reason=reason,
+            kind="needs_input",
+            expected_run_id=verifier_task.current_run_id,
+        )
+
+        result = kb.terminal_control_tick(conn)
+
+        assert result.needs_max == []
+        assert result.remediations_created == []
+        assert result.remediations_reused == [(original, verifier)]
+        verifier_task = kb.get_task(conn, verifier)
+        assert verifier_task is not None and verifier_task.status == "ready"
+        assert _latest_event(conn, original, "control_needs_max") is None
+        classified = _latest_event(conn, verifier, "control_classified")
+        assert '"classification": "AGENT_REMEDIABLE"' in classified["payload"]
+        assert '"blocker_category": "agent_remediable"' in classified["payload"]
+
+
+@pytest.mark.parametrize(
+    ("title", "reason", "expected"),
+    [
+        ("Release", "Need explicit production publishing approval", "protected_release_approval"),
+        ("Run task", "API key access is unavailable", "credentials_access"),
+        ("Cleanup", "Permanent deletion is irreversible", "irreversible_risk"),
+        ("Upgrade", "Requires a material cost tradeoff", "material_cost_tradeoff"),
+        ("Feature", "Acceptance is ambiguous and needs a human decision", "scope_acceptance_decision"),
+        ("Publish release", "review-required: inspect commits and test verification", "agent_remediable"),
+    ],
+)
+def test_terminal_blocker_taxonomy_is_closed(title, reason, expected):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title=title)
+        task = kb.get_task(conn, task_id)
+        assert task is not None
+        event = kb.Event(
+            id=1, task_id=task.id, kind="blocked",
+            payload={"reason": reason}, created_at=0,
+        )
+        category = kb._terminal_control_blocker_category(task, event)
+        assert category == expected
+        assert category in kb.TERMINAL_BLOCKER_CATEGORIES
+
+
 def test_invalid_assignee_is_reported_instead_of_creating_continuation(monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: False)
     with kb.connect() as conn:

@@ -5176,6 +5176,23 @@ def _record_completion_rejection(
     )
 
 
+def _required_descendant_completion_reasons(
+    conn: sqlite3.Connection, task: Task,
+) -> list[str]:
+    """Reject closure roots while required descendants remain unfinished."""
+    if not task.completion_contract or task.closure_owner:
+        return []
+    unresolved = conn.execute(
+        "SELECT id FROM tasks WHERE closure_root_id=? "
+        "AND status NOT IN ('done','archived') ORDER BY created_at, id LIMIT 4",
+        (task.id,),
+    ).fetchall()
+    if not unresolved:
+        return []
+    ids = ", ".join(str(row["id"]) for row in unresolved)
+    return [f"required descendants remain unfinished: {ids}"[:200]]
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -5256,6 +5273,8 @@ def complete_task(
     rejection_reasons = _completion_contract_reasons(
         task.completion_contract, summary, result, metadata,
     )
+    rejection_reasons.extend(_required_descendant_completion_reasons(conn, task))
+    rejection_reasons = list(dict.fromkeys(rejection_reasons))[:8]
     if rejection_reasons:
         with write_txn(conn):
             # Re-read under the write lock so rejection cannot attach to a stale run.
@@ -5291,6 +5310,11 @@ def complete_task(
                        block_recurrences = 0
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
+                   AND (closure_owner=1 OR NOT EXISTS (
+                       SELECT 1 FROM tasks AS required
+                        WHERE required.closure_root_id=tasks.id
+                          AND required.status NOT IN ('done','archived')
+                   ))
                 """,
                 (result, completion_outcome, now, task_id),
             )
@@ -5310,6 +5334,11 @@ def complete_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
+                   AND (closure_owner=1 OR NOT EXISTS (
+                       SELECT 1 FROM tasks AS required
+                        WHERE required.closure_root_id=tasks.id
+                          AND required.status NOT IN ('done','archived')
+                   ))
                 """,
                 (result, completion_outcome, now, task_id, int(expected_run_id)),
             )
@@ -7329,14 +7358,46 @@ _TERMINAL_CONTROL_SOURCE_KINDS = frozenset({
     "completed", "blocked", "timed_out", "iteration_exhausted", "crashed", "gave_up",
     "protocol_violation", "reclaimed", "stale", "failed", "cancelled",
 })
-_TERMINAL_CONTROL_NEEDS_MAX_RE = re.compile(
-    r"\b(approval|approve|credential|secret|api[\s_-]?key|password|token|"
-    r"permission|access(?:[\s_-]+denied)?|unauthori[sz]ed|forbidden|"
-    r"production|publish(?:ing)?|public[\s_-]+release|deploy(?:ment)?[\s_-]+approval|"
-    r"irreversible|destructive|delete[\s_-]+permanently|material[\s_-]+cost|"
-    r"billing|budget|paid|trade[\s_-]?off|new[\s_-]+scope|scope[\s_-]+change|"
-    r"ambiguous|unclear[\s_-]+acceptance|human[\s_-]+decision)\b",
+TERMINAL_BLOCKER_AGENT_REMEDIABLE = "agent_remediable"
+TERMINAL_BLOCKER_SCOPE_ACCEPTANCE = "scope_acceptance_decision"
+TERMINAL_BLOCKER_PROTECTED_RELEASE = "protected_release_approval"
+TERMINAL_BLOCKER_CREDENTIALS_ACCESS = "credentials_access"
+TERMINAL_BLOCKER_IRREVERSIBLE_RISK = "irreversible_risk"
+TERMINAL_BLOCKER_COST_TRADEOFF = "material_cost_tradeoff"
+TERMINAL_BLOCKER_CATEGORIES = frozenset({
+    TERMINAL_BLOCKER_AGENT_REMEDIABLE,
+    TERMINAL_BLOCKER_SCOPE_ACCEPTANCE,
+    TERMINAL_BLOCKER_PROTECTED_RELEASE,
+    TERMINAL_BLOCKER_CREDENTIALS_ACCESS,
+    TERMINAL_BLOCKER_IRREVERSIBLE_RISK,
+    TERMINAL_BLOCKER_COST_TRADEOFF,
+})
+_TERMINAL_CONTROL_AGENT_REMEDIABLE_RE = re.compile(
+    r"\b(review[- ]required|code[ -]review|commit[ -]inspection|test(?:s|ing)?[ -]verification|"
+    r"reconcil(?:e|iation)|integrat(?:e|ion)|review[- ]only|"
+    r"inspect(?:ing)?[ -](?:the[ -])?(?:commits?|changes?|diff|results?|artifacts?)|"
+    r"verify(?:ing)?[ -](?:the[ -])?(?:commits?|changes?|tests?|results?|artifacts?))\b",
     re.IGNORECASE,
+)
+_TERMINAL_CONTROL_HUMAN_GATE_PATTERNS = (
+    (TERMINAL_BLOCKER_PROTECTED_RELEASE, re.compile(
+        r"\b(production|publish(?:ing)?|public[\s_-]+release|"
+        r"deploy(?:ment)?[\s_-]+approval)\b", re.IGNORECASE,
+    )),
+    (TERMINAL_BLOCKER_CREDENTIALS_ACCESS, re.compile(
+        r"\b(credential|secret|api[\s_-]?key|password|token|permission|"
+        r"access(?:[\s_-]+denied)?|unauthori[sz]ed|forbidden)\b", re.IGNORECASE,
+    )),
+    (TERMINAL_BLOCKER_IRREVERSIBLE_RISK, re.compile(
+        r"\b(irreversible|destructive|delete[\s_-]+permanently)\b", re.IGNORECASE,
+    )),
+    (TERMINAL_BLOCKER_COST_TRADEOFF, re.compile(
+        r"\b(material[\s_-]+cost|billing|budget|paid|trade[\s_-]?off)\b", re.IGNORECASE,
+    )),
+    (TERMINAL_BLOCKER_SCOPE_ACCEPTANCE, re.compile(
+        r"\b(approval|approve|new[\s_-]+scope|scope[\s_-]+change|ambiguous|"
+        r"unclear[\s_-]+acceptance|human[\s_-]+decision)\b", re.IGNORECASE,
+    )),
 )
 
 
@@ -7363,14 +7424,21 @@ def _terminal_control_reason(task: Task, event: Event) -> str:
     return str(task.last_failure_error or "")[:1000]
 
 
-def _terminal_control_requires_max(task: Task, event: Event) -> bool:
-    # Classify the stop boundary, not arbitrary acceptance prose. A body may say
-    # "do not deploy to production" and must not therefore turn a code-review
-    # stop into NEEDS_MAX. The title is included for explicit action cards such
-    # as "Publish release" where a terse blocker may only say "waiting".
-    return bool(_TERMINAL_CONTROL_NEEDS_MAX_RE.search(
-        " ".join(filter(None, [task.title, _terminal_control_reason(task, event)]))
-    ))
+def _terminal_control_blocker_category(task: Task, event: Event) -> str:
+    """Classify a stop into one closed blocker taxonomy.
+
+    Explicit routine review/verification wording wins over broad title terms.
+    A release-named card therefore does not page a human when its actual stop
+    only asks another agent to inspect code, commits, tests, or integration.
+    """
+    reason = _terminal_control_reason(task, event)
+    if _TERMINAL_CONTROL_AGENT_REMEDIABLE_RE.search(reason):
+        return TERMINAL_BLOCKER_AGENT_REMEDIABLE
+    boundary = " ".join(filter(None, [task.title, reason]))
+    for category, pattern in _TERMINAL_CONTROL_HUMAN_GATE_PATTERNS:
+        if pattern.search(boundary):
+            return category
+    return TERMINAL_BLOCKER_AGENT_REMEDIABLE
 
 
 def _terminal_control_completion_verified(
@@ -8308,25 +8376,55 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                     "ambiguous acceptance: bounded remediation could not produce "
                     "verified completion evidence"
                 )
-            with write_txn(conn):
-                conn.execute(
-                    "UPDATE tasks SET status='blocked', claim_lock=NULL, "
-                    "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
-                    (original_id,),
-                )
-                _terminal_control_mark_classified(
-                    conn, task.id, event, "NEEDS_MAX",
-                    original_task_id=original_id, reason=reason,
-                )
-                _append_event(
-                    conn, original_id, "control_needs_max",
-                    {
-                        "continuation_task_id": task.id,
-                        "source_event_id": event.id,
-                        "reason": reason,
-                    },
-                )
-            result.needs_max.append(original_id)
+            blocker_category = _terminal_control_blocker_category(task, event)
+            if blocker_category == TERMINAL_BLOCKER_AGENT_REMEDIABLE:
+                with write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET status='ready', completed_at=NULL, "
+                        "completion_outcome=NULL, claim_lock=NULL, claim_expires=NULL, "
+                        "worker_pid=NULL WHERE id=?",
+                        (task.id,),
+                    )
+                    _terminal_control_mark_classified(
+                        conn, task.id, event, "AGENT_REMEDIABLE",
+                        original_task_id=original_id,
+                        continuation_task_id=task.id,
+                        blocker_category=blocker_category,
+                        action="reuse_bounded_continuation",
+                        reason=reason,
+                    )
+                    _append_event(
+                        conn, original_id, "remediation_reused",
+                        {
+                            "continuation_task_id": task.id,
+                            "source_event_id": event.id,
+                            "bounded_runtime_seconds": TERMINAL_CONTROL_MAX_RUNTIME_SECONDS,
+                            "max_retries": 1,
+                        },
+                    )
+                result.remediations_reused.append((original_id, task.id))
+            else:
+                with write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET status='blocked', claim_lock=NULL, "
+                        "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
+                        (original_id,),
+                    )
+                    _terminal_control_mark_classified(
+                        conn, task.id, event, "NEEDS_MAX",
+                        original_task_id=original_id, reason=reason,
+                        blocker_category=blocker_category,
+                    )
+                    _append_event(
+                        conn, original_id, "control_needs_max",
+                        {
+                            "continuation_task_id": task.id,
+                            "source_event_id": event.id,
+                            "reason": reason,
+                            "blocker_category": blocker_category,
+                        },
+                    )
+                result.needs_max.append(original_id)
             continue
 
         if event.kind == "completed" and task.status == "done":
@@ -8385,7 +8483,8 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 )
             task = get_task(conn, task.id) or task
 
-        if _terminal_control_requires_max(task, event):
+        blocker_category = _terminal_control_blocker_category(task, event)
+        if blocker_category != TERMINAL_BLOCKER_AGENT_REMEDIABLE:
             reason = _terminal_control_reason(task, event) or "human authorization or decision required"
             with write_txn(conn):
                 conn.execute(
@@ -8395,10 +8494,15 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 )
                 _terminal_control_mark_classified(
                     conn, task.id, event, "NEEDS_MAX", reason=reason,
+                    blocker_category=blocker_category,
                 )
                 _append_event(
                     conn, task.id, "control_needs_max",
-                    {"source_event_id": event.id, "reason": reason},
+                    {
+                        "source_event_id": event.id,
+                        "reason": reason,
+                        "blocker_category": blocker_category,
+                    },
                     run_id=event.run_id,
                 )
             result.needs_max.append(task.id)
@@ -8514,6 +8618,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
             _terminal_control_mark_classified(
                 conn, task.id, event, "AGENT_REMEDIABLE",
                 continuation_task_id=continuation_id,
+                blocker_category=blocker_category,
                 action="created" if created else "reused",
             )
             _append_event(

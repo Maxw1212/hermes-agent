@@ -166,6 +166,37 @@ def test_review_findings_complete_as_revise_but_do_not_close_parent(kanban_home)
         assert not _events(conn, implementation, "control_complete")
 
 
+def test_implementation_rejects_unfinished_required_closure_descendant(kanban_home):
+    with kb.connect() as conn:
+        implementation = kb.create_task(
+            conn,
+            title="implementation root",
+            completion_contract="implementation",
+        )
+        required = kb.create_task(
+            conn,
+            title="required acceptance",
+            closure_root_id=implementation,
+        )
+
+        with pytest.raises(kb.CompletionRejectedError, match="required descendants"):
+            kb.complete_task(
+                conn,
+                implementation,
+                summary="Implementation and local tests pass.",
+                metadata={
+                    "outcome": "PASS",
+                    "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                    "tests": ["focused suite: PASS"],
+                },
+            )
+
+        implementation_task = kb.get_task(conn, implementation)
+        required_task = kb.get_task(conn, required)
+        assert implementation_task is not None and implementation_task.status != "done"
+        assert required_task is not None and required_task.status != "done"
+
+
 def test_verification_pass_requires_acceptance_evidence(kanban_home):
     with kb.connect() as conn:
         task_id = kb.create_task(

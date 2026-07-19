@@ -111,7 +111,12 @@ async def test_transitive_closure_delivers_one_final_ack_to_exact_origin(
         child = kb.create_task(conn, title="required child", parents=[owner])
         kb.complete_task(
             conn, owner, summary="checkpoint",
-            metadata={"artifacts": [str(proof)], "verification": "pass"},
+            metadata={
+                "outcome": "PASS",
+                "acceptance": ["checkpoint artifact inspection: PASS"],
+                "artifacts": [str(proof)],
+                "verification": "pass",
+            },
         )
         kb.terminal_control_tick(conn)
         assert conn.execute(
@@ -322,6 +327,66 @@ async def test_notifier_second_needs_max_decision_delivers(kanban_home):
         f"Should receive 2 NEEDS_MAX notifications, but only get {len(blocked_deliveries)} count\n"
         f"Message {delivered_msgs}"
     )
+
+
+@pytest.mark.asyncio
+async def test_review_required_source_event_2091_sends_no_blocked_telegram_message(
+    kanban_home,
+):
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    reason = (
+        "review-required: inspect commits b51c7e23e and bc065aaf4; "
+        "172/172 focused tests, 116/116 broader Kanban tests, and 54/54 API "
+        "tests pass, with clean worktree at bc065aaf4."
+    )
+    with kb.connect() as conn:
+        original = kb.create_task(
+            conn,
+            title="Enforce structured Kanban completion contracts",
+            assignee="platform-dev",
+        )
+        kb.add_notify_sub(
+            conn, task_id=original, platform="telegram", chat_id="chat1",
+            thread_id="exact-topic",
+        )
+        kb.block_task(conn, original, reason="review-required: verify implementation")
+        verifier = kb.terminal_control_tick(conn).remediations_created[0][1]
+        assert kb.claim_task(conn, verifier)
+        verifier_task = kb.get_task(conn, verifier)
+        assert verifier_task is not None and verifier_task.current_run_id is not None
+        kb.block_task(
+            conn,
+            verifier,
+            reason=reason,
+            kind="needs_input",
+            expected_run_id=verifier_task.current_run_id,
+        )
+        result = kb.terminal_control_tick(conn)
+        assert result.remediations_reused == [(original, verifier)]
+        assert result.needs_max == []
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock()
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+    original_sleep = asyncio.sleep
+    ticks = 0
+
+    async def _stop_after_collection(_):
+        nonlocal ticks
+        await original_sleep(0)
+        ticks += 1
+        if ticks >= 3:
+            runner._running = False
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_stop_after_collection):
+        await asyncio.wait_for(runner._kanban_notifier_watcher(interval=1), timeout=10.0)
+
+    fake_adapter.send.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

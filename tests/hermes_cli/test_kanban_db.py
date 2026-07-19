@@ -1869,15 +1869,10 @@ def test_dispatch_spawn_failure_releases_claim(kanban_home, all_assignees_spawna
         assert kb.get_task(conn, t).claim_lock is None
 
 
-def test_dispatch_max_spawn_counts_existing_running_tasks(
+def test_dispatch_max_spawn_is_independent_of_existing_running_tasks(
     kanban_home, all_assignees_spawnable
 ):
-    """max_spawn is a live concurrency cap, not a per-tick spawn cap.
-
-    Without counting tasks already in ``running``, every dispatcher tick can
-    launch up to ``max_spawn`` more workers while previous workers are still
-    alive. Long-running boards then accumulate unbounded worker subprocesses.
-    """
+    """max_spawn limits this tick; max_in_progress limits live workers."""
     spawns = []
 
     def fake_spawn(task, workspace):
@@ -1892,15 +1887,15 @@ def test_dispatch_max_spawn_counts_existing_running_tasks(
 
         res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=2)
 
-        assert res.spawned == []
-        assert spawns == []
-        assert kb.get_task(conn, ready).status == "ready"
+        assert len(res.spawned) == 1
+        assert spawns == [ready]
+        assert kb.get_task(conn, ready).status == "running"
 
 
-def test_dispatch_max_spawn_fills_remaining_capacity(
+def test_dispatch_max_spawn_uses_full_per_tick_budget(
     kanban_home, all_assignees_spawnable
 ):
-    """When below cap, dispatch only fills available worker slots."""
+    """Existing workers do not consume the per-tick spawn budget."""
     spawns = []
 
     def fake_spawn(task, workspace):
@@ -1914,10 +1909,10 @@ def test_dispatch_max_spawn_fills_remaining_capacity(
 
         res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=2)
 
-        assert len(res.spawned) == 1
-        assert spawns == [ready_a]
+        assert len(res.spawned) == 2
+        assert spawns == [ready_a, ready_b]
         assert kb.get_task(conn, ready_a).status == "running"
-        assert kb.get_task(conn, ready_b).status == "ready"
+        assert kb.get_task(conn, ready_b).status == "running"
 
 
 def test_dispatch_reclaims_stale_before_spawning(kanban_home):

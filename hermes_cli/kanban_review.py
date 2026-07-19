@@ -102,6 +102,7 @@ def _notification_status(
     expected_platform = str(getattr(task, "delivery_platform", None) or "").lower()
     expected_chat = str(getattr(task, "delivery_chat_id", None) or "")
     expected_thread = str(getattr(task, "delivery_thread_id", None) or "")
+    expected_profile = str(getattr(task, "delivery_profile", None) or "")
     if not expected_platform or not expected_chat:
         return "pending"
     expected_fingerprint = hashlib.sha256(expected_chat.encode()).hexdigest()[:12]
@@ -118,6 +119,7 @@ def _notification_status(
             str(payload.get("platform") or "").lower() == expected_platform
             and str(payload.get("chat_id_fingerprint") or "") == expected_fingerprint
             and str(payload.get("thread_id") or "") == expected_thread
+            and str(payload.get("notifier_profile") or "") == expected_profile
         )
         if event_id == int(control_event_id) and route_matches:
             return "delivered" if row["kind"] == "notification_delivered" else "failed"

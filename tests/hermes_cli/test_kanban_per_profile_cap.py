@@ -181,6 +181,39 @@ def test_global_cap_accounts_for_every_ready_task(isolated_kanban_home_with_prof
     assert spawned.isdisjoint(waited)
 
 
+def test_two_of_three_running_admits_exactly_one_more(
+    isolated_kanban_home_with_profiles,
+):
+    """max_spawn is per tick; max_in_progress is the live board cap."""
+    kb = isolated_kanban_home_with_profiles
+    with kb.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        for i in range(2):
+            running = kb.create_task(conn, title=f"running-{i}", assignee="alpha")
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status='running', claim_lock=? WHERE id=?",
+                    (f"test:{i}", running),
+                )
+        ready = [
+            kb.create_task(conn, title=f"ready-{i}", assignee="alpha")
+            for i in range(2)
+        ]
+
+        result = kb.dispatch_once(
+            conn,
+            spawn_fn=_fake_spawn,
+            dry_run=True,
+            max_spawn=3,
+            max_in_progress=3,
+        )
+
+    assert [row[0] for row in result.spawned] == [ready[0]]
+    assert result.admission_waiters == [
+        {"task_id": ready[1], "reason": "global_concurrency_cap"}
+    ]
+
+
 def test_workspace_resolution_failure_is_bucketed_and_auto_blocked(
     isolated_kanban_home_with_profiles, monkeypatch,
 ):

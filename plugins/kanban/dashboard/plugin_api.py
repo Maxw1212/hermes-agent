@@ -36,8 +36,10 @@ the port.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import asdict
@@ -48,6 +50,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, Web
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from agent.redact import redact_sensitive_text
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_review import review_ownership
@@ -154,6 +157,16 @@ BOARD_COLUMNS: list[str] = [
 
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
+_CONTROL_TASK_ID_RE = re.compile(r"^t_[a-f0-9]{8,64}$")
+
+
+def _safe_control_reason(value: Any) -> str:
+    return redact_sensitive_text(str(value or ""), force=True).strip()[:500]
+
+
+def _control_continuation_id(value: Any) -> Optional[str]:
+    candidate = str(value or "").strip()
+    return candidate if _CONTROL_TASK_ID_RE.fullmatch(candidate) else None
 
 
 def _task_dict(
@@ -161,6 +174,7 @@ def _task_dict(
     *,
     conn: Optional[sqlite3.Connection] = None,
     latest_summary: Optional[str] = None,
+    control_state: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     d = asdict(task)
     # Add derived age metrics so the UI can colour stale cards without
@@ -181,8 +195,198 @@ def _task_dict(
     finally:
         if owns_conn:
             review_conn.close()
+    d["control_state"] = control_state
     # Keep body short on list endpoints; full body comes from /tasks/:id.
     return d
+
+
+def _control_state_map(
+    conn: sqlite3.Connection,
+    tasks: list[kanban_db.Task],
+) -> dict[str, dict[str, Any]]:
+    """Project blocked control ownership without exposing exact chat ids."""
+    blocked = [task for task in tasks if task.status == "blocked"]
+    if not blocked:
+        return {}
+    task_by_id = {task.id: task for task in blocked}
+    ids = list(task_by_id)
+    placeholders = ",".join("?" for _ in ids)
+
+    classified_rows = conn.execute(
+        "SELECT e.task_id, e.id, e.payload FROM task_events e JOIN ("
+        " SELECT task_id, MAX(id) AS id FROM task_events "
+        f" WHERE kind='control_classified' AND task_id IN ({placeholders}) "
+        " GROUP BY task_id"
+        ") latest ON latest.id=e.id",
+        tuple(ids),
+    ).fetchall()
+    classified: dict[str, dict[str, Any]] = {}
+    continuation_ids: set[str] = set()
+    for row in classified_rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        classified[row["task_id"]] = payload
+        continuation_id = _control_continuation_id(payload.get("continuation_task_id"))
+        if continuation_id:
+            continuation_ids.add(continuation_id)
+
+    continuation_rows: dict[str, dict[str, Any]] = {}
+    if continuation_ids:
+        continuation_placeholders = ",".join("?" for _ in continuation_ids)
+        continuation_rows = {
+            row["id"]: dict(row)
+            for row in conn.execute(
+                "SELECT id, title, status, assignee FROM tasks "
+                f"WHERE id IN ({continuation_placeholders})",
+                tuple(sorted(continuation_ids)),
+            ).fetchall()
+        }
+
+    needs_max_rows = conn.execute(
+        "SELECT e.task_id, e.id, e.payload FROM task_events e JOIN ("
+        " SELECT task_id, MAX(id) AS id FROM task_events "
+        f" WHERE kind='control_needs_max' AND task_id IN ({placeholders}) "
+        " GROUP BY task_id"
+        ") latest ON latest.id=e.id",
+        tuple(ids),
+    ).fetchall()
+    needs_max: dict[str, tuple[int, dict[str, Any]]] = {}
+    for row in needs_max_rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        needs_max[row["task_id"]] = (
+            int(row["id"]), payload if isinstance(payload, dict) else {},
+        )
+
+    delivery_acks: dict[tuple[str, int], list[tuple[str, dict[str, Any]]]] = {}
+    ack_rows = conn.execute(
+        "SELECT task_id, kind, payload FROM task_events "
+        f"WHERE task_id IN ({placeholders}) AND kind IN "
+        "('notification_delivered','notification_delivery_failed') ORDER BY id",
+        tuple(ids),
+    ).fetchall()
+    for row in ack_rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+            event_id = int(payload.get("event_id"))
+        except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+            continue
+        delivery_acks.setdefault((row["task_id"], event_id), []).append(
+            (row["kind"], payload)
+        )
+
+    projected: dict[str, dict[str, Any]] = {}
+    for task_id, payload in classified.items():
+        task = task_by_id[task_id]
+        classification = str(payload.get("classification") or "").upper()
+        reason = _safe_control_reason(payload.get("reason"))
+        category = str(payload.get("blocker_category") or "").strip()
+        continuation_id = _control_continuation_id(payload.get("continuation_task_id"))
+        continuation = continuation_rows.get(continuation_id or "")
+        continuation_status = continuation.get("status") if continuation else None
+
+        if classification == "AGENT_REMEDIABLE" and continuation is not None:
+            if continuation_status == "running":
+                effective_state = "AGENT_REVIEW_IN_PROGRESS"
+                label = "AGENT REVIEW IN PROGRESS"
+            elif continuation_status in {"done", "archived"}:
+                effective_state = "AGENT_REVIEW_RESOLVED"
+                label = "AGENT REVIEW RESOLVED"
+            else:
+                effective_state = "AGENT_REVIEW_QUEUED"
+                label = "AGENT REVIEW QUEUED"
+            projected[task_id] = {
+                "effective_state": effective_state,
+                "label": label,
+                "next_action_owner": (
+                    f"Hermes agent (@{continuation.get('assignee')})"
+                    if continuation.get("assignee") else "Hermes agent"
+                ),
+                "reason": reason or "Bounded agent verification and remediation is in progress.",
+                "action_required": "None",
+                "linked_continuation": {
+                    "id": continuation_id,
+                    "title": continuation.get("title"),
+                    "status": continuation_status,
+                },
+                "manual_controls_suppressed": continuation_status not in {"done", "archived"},
+                "notification": {"status": "not_applicable"},
+            }
+            continue
+
+        if classification != "NEEDS_MAX":
+            continue
+        control_event_id, decision_payload = needs_max.get(task_id, (0, {}))
+        category = str(decision_payload.get("blocker_category") or category).strip()
+        reason = _safe_control_reason(decision_payload.get("reason") or reason)
+        if category == kanban_db.TERMINAL_BLOCKER_CREDENTIALS_ACCESS:
+            effective_state = "BLOCKED_ACCESS_CREDENTIALS"
+            label = "BLOCKED — ACCESS/CREDENTIALS"
+        elif category == kanban_db.TERMINAL_BLOCKER_PROTECTED_RELEASE:
+            effective_state = "BLOCKED_PROTECTED_APPROVAL"
+            label = "BLOCKED — PROTECTED APPROVAL"
+        else:
+            effective_state = "WAITING_FOR_MAX_REVIEW"
+            label = "WAITING FOR MAX REVIEW"
+        exact_origin = bool(
+            task.delivery_required and task.delivery_platform and task.delivery_chat_id
+        )
+        expected_chat_fingerprint = hashlib.sha256(
+            str(task.delivery_chat_id or "").encode()
+        ).hexdigest()[:12]
+        expected_notifier_profile = str(task.delivery_profile or "")
+        notification_status = None
+        for ack_kind, ack_payload in delivery_acks.get(
+            (task_id, control_event_id), []
+        ):
+            # A delivery acknowledgement only counts for the task's persisted
+            # exact origin. An ack for another chat/thread must not make the UI
+            # claim that Max received this control event.
+            if (
+                str(ack_payload.get("platform") or "").lower()
+                != str(task.delivery_platform or "").lower()
+                or str(ack_payload.get("chat_id_fingerprint") or "")
+                != expected_chat_fingerprint
+                or str(ack_payload.get("thread_id") or "")
+                != str(task.delivery_thread_id or "")
+                or str(ack_payload.get("notifier_profile") or "")
+                != expected_notifier_profile
+            ):
+                continue
+            notification_status = (
+                "delivered" if ack_kind == "notification_delivered" else "failed"
+            )
+        if notification_status is None:
+            notification_status = "pending" if exact_origin else "unroutable"
+        projected[task_id] = {
+            "effective_state": effective_state,
+            "label": label,
+            "next_action_owner": "Max",
+            "reason": reason or "A human decision is required.",
+            "action_required": reason or "Review the blocker and choose how to proceed.",
+            "linked_continuation": (
+                {
+                    "id": continuation_id,
+                    "title": continuation.get("title") if continuation else None,
+                    "status": continuation_status,
+                }
+                if continuation_id else None
+            ),
+            "manual_controls_suppressed": False,
+            "notification": {
+                "status": notification_status,
+                "event_id": control_event_id or None,
+                "platform": task.delivery_platform if exact_origin else None,
+                "thread_scoped": bool(task.delivery_thread_id) if exact_origin else False,
+            },
+        }
+    return projected
 
 
 def _event_dict(event: kanban_db.Event) -> dict[str, Any]:
@@ -496,13 +700,19 @@ def get_board(
         # for boards with hundreds of tasks). Truncated to a card-size
         # preview here — the full text is available via /tasks/:id.
         summary_map = kanban_db.latest_summaries(conn, [t.id for t in tasks])
+        control_states = _control_state_map(conn, tasks)
 
         for t in tasks:
             full = summary_map.get(t.id)
             preview = (
                 full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None
             )
-            d = _task_dict(t, conn=conn, latest_summary=preview)
+            d = _task_dict(
+                t,
+                conn=conn,
+                latest_summary=preview,
+                control_state=control_states.get(t.id),
+            )
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -583,7 +793,12 @@ def get_task(
         # operators can read the complete worker handoff without making
         # a second round-trip. Cards on /board carry a 200-char preview.
         full_summary = kanban_db.latest_summary(conn, task_id)
-        task_d = _task_dict(task, conn=conn, latest_summary=full_summary)
+        task_d = _task_dict(
+            task,
+            conn=conn,
+            latest_summary=full_summary,
+            control_state=_control_state_map(conn, [task]).get(task.id),
+        )
         links = _links_for(conn, task_id)
         child_ids = links["children"]
         child_summaries = kanban_db.latest_summaries(conn, child_ids)

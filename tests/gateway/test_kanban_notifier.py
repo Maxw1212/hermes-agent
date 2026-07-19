@@ -216,13 +216,16 @@ def test_protocol_violation_is_silent_until_one_needs_max_decision(tmp_path, mon
 
     conn = kb.connect()
     try:
-        tid = kb.create_task(conn, title="closure failure", assignee="worker")
-        kb.add_notify_sub(
+        tid = kb.create_task(
             conn,
-            task_id=tid,
-            platform="telegram",
-            chat_id="-100-test",
-            thread_id="1102",
+            title="closure failure",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "-100-test",
+                "thread_id": "1102",
+            },
         )
         kb._append_event(conn, tid, kind="protocol_violation")
         kb._append_event(conn, tid, kind="gave_up")
@@ -243,6 +246,47 @@ def test_protocol_violation_is_silent_until_one_needs_max_decision(tmp_path, mon
     assert "ACTION REQUIRED" in adapter.sent[0]["text"]
     assert adapter.sent[0]["chat_id"] == "-100-test"
     assert adapter.sent[0]["metadata"] == {"thread_id": "1102"}
+
+
+def test_needs_max_uses_only_persisted_exact_origin(tmp_path, monkeypatch):
+    db_path = tmp_path / "exact-only.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="exact only",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "exact-chat",
+                "thread_id": "839",
+            },
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="telegram",
+            chat_id="home-fallback",
+            thread_id="",
+        )
+        kb._append_event(
+            conn,
+            tid,
+            kind="control_needs_max",
+            payload={"reason": "approval required"},
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert [item["chat_id"] for item in adapter.sent] == ["exact-chat"]
+    assert adapter.sent[0]["metadata"] == {"thread_id": "839"}
 
 
 class FailingAdapter:
@@ -410,8 +454,43 @@ def test_kanban_notifier_failure_retry_ceiling_survives_runner_restarts(tmp_path
             platform="telegram",
             chat_id="wrong-chat",
         ) == 0
+        assert kb.notify_delivery_failure_count(
+            conn,
+            task_id=tid,
+            event_id=source_event,
+            platform="telegram",
+            chat_id="chat-1",
+            notifier_profile="wrong-profile",
+        ) == 0
     finally:
         conn.close()
+
+
+def test_delivery_failure_event_redacts_adapter_error(tmp_path, monkeypatch):
+    db_path = tmp_path / "redacted-send-failure.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    class SecretFailingAdapter(FailingAdapter):
+        async def send(self, chat_id, text, metadata=None):
+            self.attempts += 1
+            raise RuntimeError("OPENAI_API_KEY=fake_sensitive_value_123")
+
+    runner = _make_runner(SecretFailingAdapter())
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    conn = kb.connect()
+    try:
+        payload = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? "
+            "AND kind='notification_delivery_failed' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()["payload"]
+    finally:
+        conn.close()
+    assert "fake_sensitive_value_123" not in payload
+    assert "OPENAI_API_KEY=***" in payload
 
 
 def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_path, monkeypatch):
@@ -422,8 +501,13 @@ def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_pat
 
     conn = kb.connect()
     try:
-        tid = kb.create_task(conn, title="cycle test", assignee="worker")
-        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        tid = kb.create_task(
+            conn,
+            title="cycle test",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={"platform": "telegram", "chat_id": "chat-1"},
+        )
         kb._append_event(conn, tid, kind="crashed")
         kb._append_event(conn, tid, kind="reclaimed")
         kb._append_event(conn, tid, kind="crashed")

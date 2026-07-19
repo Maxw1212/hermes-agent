@@ -481,6 +481,225 @@ def test_task_detail_404_on_unknown(client):
     assert r.status_code == 404
 
 
+def test_agent_remediation_projects_queued_running_resolved_states(client):
+    (Path.home() / ".hermes" / "profiles" / "worker").mkdir(parents=True)
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="finish deterministic verification", assignee="worker")
+        kb.block_task(
+            conn,
+            task_id,
+            reason="review-required: verify the existing output",
+        )
+        control = kb.terminal_control_tick(conn)
+        assert len(control.remediations_created) == 1
+        source_id, continuation_id = control.remediations_created[0]
+        assert source_id == task_id
+    finally:
+        conn.close()
+
+    detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()["task"]
+    state = detail["control_state"]
+    assert state["effective_state"] == "AGENT_REVIEW_QUEUED"
+    assert state["next_action_owner"] == "Hermes agent (@worker)"
+    assert state["action_required"] == "None"
+    assert state["linked_continuation"]["id"] == continuation_id
+    assert state["manual_controls_suppressed"] is True
+
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='running', claim_lock='test' WHERE id=?",
+                (continuation_id,),
+            )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["effective_state"] == "AGENT_REVIEW_IN_PROGRESS"
+    assert state["linked_continuation"]["status"] == "running"
+
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', claim_lock=NULL WHERE id=?",
+                (continuation_id,),
+            )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["effective_state"] == "AGENT_REVIEW_RESOLVED"
+    assert state["manual_controls_suppressed"] is False
+
+
+def test_needs_max_projects_owner_reason_and_exact_origin_delivery(client):
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(
+            conn,
+            title="protected rollout",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "origin-chat",
+                "thread_id": "839",
+                "notifier_profile": "platform-dev",
+            },
+        )
+        kb.block_task(
+            conn,
+            task_id,
+            reason="explicit production approval required before rollout",
+            kind="needs_input",
+        )
+        control = kb.terminal_control_tick(conn)
+        assert control.needs_max == [task_id]
+        event_id = conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id=? AND kind='control_needs_max'",
+            (task_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["effective_state"] == "BLOCKED_PROTECTED_APPROVAL"
+    assert state["next_action_owner"] == "Max"
+    assert "production approval" in state["reason"]
+    assert state["action_required"] == state["reason"]
+    assert state["notification"] == {
+        "status": "pending",
+        "event_id": event_id,
+        "platform": "telegram",
+        "thread_scoped": True,
+    }
+
+    conn = kb.connect()
+    try:
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="origin-chat",
+            thread_id="wrong-thread",
+            notifier_profile="platform-dev",
+            delivered=True,
+        )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["notification"]["status"] == "pending"
+
+    conn = kb.connect()
+    try:
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="origin-chat",
+            thread_id="839",
+            notifier_profile="wrong-profile",
+            delivered=True,
+        )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["notification"]["status"] == "pending"
+
+    conn = kb.connect()
+    try:
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="origin-chat",
+            thread_id="839",
+            notifier_profile="platform-dev",
+            delivered=False,
+            error="temporary adapter failure",
+        )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["notification"]["status"] == "failed"
+
+    conn = kb.connect()
+    try:
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="origin-chat",
+            thread_id="839",
+            notifier_profile="platform-dev",
+            delivered=True,
+        )
+    finally:
+        conn.close()
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["notification"]["status"] == "delivered"
+
+
+def test_control_projection_redacts_reason_and_rejects_unbounded_continuation_id(client):
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(
+            conn,
+            title="safe projection",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={"platform": "telegram", "chat_id": "origin-chat"},
+        )
+        kb.block_task(
+            conn,
+            task_id,
+            reason=(
+                "explicit production approval required; "
+                "OPENAI_API_KEY=sk-proj-super-secret-value"
+            ),
+            kind="needs_input",
+        )
+        assert kb.terminal_control_tick(conn).needs_max == [task_id]
+        kb._append_event(
+            conn,
+            task_id,
+            kind="control_classified",
+            payload={
+                "classification": "NEEDS_MAX",
+                "blocker_category": kb.TERMINAL_BLOCKER_PROTECTED_RELEASE,
+                "continuation_task_id": "not-a-task/" + ("x" * 5000),
+            },
+        )
+    finally:
+        conn.close()
+
+    state = client.get(
+        f"/api/plugins/kanban/tasks/{task_id}"
+    ).json()["task"]["control_state"]
+    assert state["linked_continuation"] is None
+    assert "super-secret-value" not in state["reason"]
+    assert "OPENAI_API_KEY=***" in state["reason"]
+
+
 # ---------------------------------------------------------------------------
 # PATCH /tasks/:id — status transitions
 # ---------------------------------------------------------------------------

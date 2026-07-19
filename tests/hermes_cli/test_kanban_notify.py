@@ -186,8 +186,13 @@ async def test_notifier_raw_abnormal_events_wait_for_final_control_decision(kind
     conn = kb.connect()
 
     try:
-        tid = kb.create_task(conn, title=f"test {kind} task", assignee="worker1")
-        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        tid = kb.create_task(
+            conn,
+            title=f"test {kind} task",
+            assignee="worker1",
+            delivery_required=True,
+            delivery_origin={"platform": "telegram", "chat_id": "chat1"},
+        )
         kb._append_event(conn, tid, kind=kind)
         kb._append_event(
             conn, tid, kind="control_needs_max",
@@ -277,8 +282,13 @@ async def test_notifier_second_needs_max_decision_delivers(kanban_home):
 
     conn = kb.connect()
     try:
-        tid = kb.create_task(conn, title="test task", assignee="worker1")
-        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        tid = kb.create_task(
+            conn,
+            title="test task",
+            assignee="worker1",
+            delivery_required=True,
+            delivery_origin={"platform": "telegram", "chat_id": "chat1"},
+        )
 
         # Cycle 1: blocked for one reason
         kb.block_task(conn, tid, reason="first block", kind="needs_input")

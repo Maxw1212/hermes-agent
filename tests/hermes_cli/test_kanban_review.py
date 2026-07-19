@@ -169,6 +169,40 @@ def test_max_notification_status_ignores_wrong_route_acknowledgement():
         assert _project(conn, task_id)["maxNotificationStatus"] == "pending"
 
 
+def test_max_notification_status_ignores_wrong_notifier_profile_acknowledgement():
+    with kb.connect() as conn:
+        task_id, event_id = _needs_max(conn, "Choose the release option")
+        conn.execute(
+            "UPDATE tasks SET delivery_profile='origin-profile' WHERE id=?",
+            (task_id,),
+        )
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="exact-chat",
+            thread_id="exact-thread",
+            notifier_profile="wrong-profile",
+            delivered=True,
+        )
+
+        assert _project(conn, task_id)["maxNotificationStatus"] == "pending"
+
+        kb.record_notify_delivery(
+            conn,
+            task_id=task_id,
+            event_ids=[event_id],
+            platform="telegram",
+            chat_id="exact-chat",
+            thread_id="exact-thread",
+            notifier_profile="origin-profile",
+            delivered=True,
+        )
+
+        assert _project(conn, task_id)["maxNotificationStatus"] == "delivered"
+
+
 def test_invalid_continuation_payload_is_not_projected():
     with kb.connect() as conn:
         task_id = _blocked(conn, "review-required: verify existing output")

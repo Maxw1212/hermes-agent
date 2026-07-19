@@ -8639,6 +8639,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                 continuation_task_id=continuation_id,
                 blocker_category=blocker_category,
                 action="created" if created else "reused",
+                reason=_terminal_control_reason(task, event),
             )
             _append_event(
                 conn, task.id,
@@ -10315,13 +10316,11 @@ def _dispatch_once_locked(
     failures the task is auto-blocked with the last error as its reason —
     prevents the dispatcher from thrashing forever on an unfixable task.
 
-    ``max_spawn`` is a **live concurrency cap**, not a per-tick spawn budget:
-    it counts tasks already in ``status='running'`` plus this tick's spawns
-    against the limit. So ``max_spawn=4`` means "at most 4 workers running
-    at any time across the whole board" — matching the gateway's stated
-    intent ("limit concurrent kanban tasks"). With a per-tick interpretation
-    a 60-second tick interval could grow concurrency by N every minute on a
-    busy board and accumulate without bound.
+    ``max_spawn`` is the per-tick spawn budget. ``max_in_progress`` is the
+    board-wide live concurrency cap. Keeping the two units separate matters
+    when the latter clamps the former to the remaining capacity: already
+    running tasks must not be counted a second time against that per-tick
+    remainder.
 
     ``spawn_fn`` defaults to ``_default_spawn``. Tests pass a stub.
     ``board`` pins workspace/log/db resolution for this tick to a specific
@@ -10364,38 +10363,28 @@ def _dispatch_once_locked(
         result.control_needs_max.extend(control.needs_max)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
-    # Count tasks already running so max_spawn enforces concurrency rather
-    # than a per-tick spawn budget. See the docstring above for the full
-    # rationale; the short version is that a 60-second tick interval with a
-    # per-tick budget of N would grow concurrency by N every tick on a busy
-    # board, since "running" tasks aren't reclaimed by completion alone —
-    # they sit in status='running' until the worker calls
-    # kanban_complete/kanban_block (or the dispatcher TTL-reclaims them).
-    running_count = 0
-    if max_spawn is not None:
-        running_count = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
-
     ready_rows = conn.execute(
         "SELECT id, assignee FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    review_rows = conn.execute(
+        "SELECT id, assignee FROM tasks "
+        "WHERE status = 'review' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
     # Honour kanban.max_in_progress: if the board already has enough running
     # tasks, skip spawning this tick so slow workers (local LLMs,
     # resource-constrained hosts) can finish what they have before more tasks
     # pile up and time out.
-    if max_in_progress is not None and ready_rows:
+    if max_in_progress is not None and (ready_rows or review_rows):
         in_progress = conn.execute(
             "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
         ).fetchone()[0]
         if in_progress >= max_in_progress:
             result.admission_waiters.extend(
                 {"task_id": row["id"], "reason": "max_in_progress"}
-                for row in ready_rows
+                for row in [*ready_rows, *review_rows]
             )
             return result
         # Only spawn enough to reach the cap, respecting max_spawn too.
@@ -10440,7 +10429,7 @@ def _dispatch_once_locked(
             # there, with the existing diagnostic.
             _default_assignee_resolved = True
     for row in ready_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if max_spawn is not None and spawned >= max_spawn:
             result.admission_waiters.append(
                 {"task_id": row["id"], "reason": "global_concurrency_cap"}
             )
@@ -10681,16 +10670,11 @@ def _dispatch_once_locked(
     # sdlc-review skill) that verifies the PR and either merges (→ done)
     # or rejects (→ back to running for the worker to fix).
     #
-    # Same concurrency model as ready dispatch: review spawns count
-    # against max_spawn alongside ready tasks, so the total number of
-    # running workers stays bounded.
-    review_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
-        "WHERE status = 'review' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
+    # Same per-tick budget as ready dispatch: review spawns count against
+    # max_spawn alongside ready tasks. The independent max_in_progress gate
+    # above is what bounds the total number of live workers.
     for row in review_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if max_spawn is not None and spawned >= max_spawn:
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
@@ -12109,7 +12093,7 @@ def claim_unseen_events_for_sub(
     """
     with write_txn(conn):
         row = conn.execute(
-            "SELECT last_event_id, claim_token, claim_expires "
+            "SELECT last_event_id, claim_token, claim_expires, notifier_profile "
             "FROM kanban_notify_subs "
             "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
             (task_id, platform, chat_id, thread_id or ""),
@@ -12152,6 +12136,7 @@ def claim_unseen_events_for_sub(
                 platform=platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
+                notifier_profile=row["notifier_profile"],
             ) >= 3:
                 # The exact route exhausted its durable retry budget. Consume
                 # raw precursor events and the failed decision atomically so a
@@ -12260,6 +12245,7 @@ def record_notify_delivery(
     platform: str,
     chat_id: str,
     thread_id: Optional[str] = None,
+    notifier_profile: Optional[str] = None,
     delivered: bool,
     error: Optional[str] = None,
 ) -> None:
@@ -12272,9 +12258,17 @@ def record_notify_delivery(
                 "platform": platform,
                 "chat_id_fingerprint": hashlib.sha256(str(chat_id).encode()).hexdigest()[:12],
                 "thread_id": thread_id or "",
+                "notifier_profile": notifier_profile or "",
             }
             if error:
-                payload["error"] = str(error)[:200]
+                # Adapter errors can echo provider responses or request
+                # details. Keep the durable event useful but never persist
+                # an unbounded/raw secret-bearing exception string.
+                from agent.redact import redact_sensitive_text
+
+                payload["error"] = redact_sensitive_text(
+                    str(error), force=True
+                ).strip()[:200]
             _append_event(conn, task_id, kind, payload)
 
 
@@ -12286,8 +12280,9 @@ def notify_delivery_failure_count(
     platform: str,
     chat_id: str,
     thread_id: Optional[str] = None,
+    notifier_profile: Optional[str] = None,
 ) -> int:
-    """Return durable failed-send attempts for one event and exact route."""
+    """Return durable failed-send attempts for one event and exact route owner."""
 
     fingerprint = hashlib.sha256(str(chat_id).encode()).hexdigest()[:12]
     rows = conn.execute(
@@ -12312,6 +12307,7 @@ def notify_delivery_failure_count(
             and str(payload.get("platform") or "").lower() == str(platform).lower()
             and str(payload.get("chat_id_fingerprint") or "") == fingerprint
             and str(payload.get("thread_id") or "") == str(thread_id or "")
+            and str(payload.get("notifier_profile") or "") == str(notifier_profile or "")
         ):
             count += 1
     return count

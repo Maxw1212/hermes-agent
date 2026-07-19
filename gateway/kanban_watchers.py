@@ -11,6 +11,8 @@ behavior-neutral move that lifts ~1,000 LOC out of run.py.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -21,6 +23,24 @@ from typing import Any, Callable, Optional
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
+_KANBAN_NOTIFY_MAX_ATTEMPTS = 3
+
+
+def _matches_persisted_delivery_origin(task: Any, sub: dict[str, Any]) -> bool:
+    """Return whether a subscription is the task's exact durable origin."""
+    if not task or not getattr(task, "delivery_required", False):
+        return False
+    if (
+        str(sub.get("platform") or "").lower()
+        != str(getattr(task, "delivery_platform", "") or "").lower()
+        or str(sub.get("chat_id") or "")
+        != str(getattr(task, "delivery_chat_id", "") or "")
+        or str(sub.get("thread_id") or "")
+        != str(getattr(task, "delivery_thread_id", "") or "")
+    ):
+        return False
+    delivery_profile = str(getattr(task, "delivery_profile", "") or "")
+    return str(sub.get("notifier_profile") or "") == delivery_profile
 
 
 def _resolve_auto_decompose_settings(
@@ -185,9 +205,9 @@ class GatewayKanbanWatchersMixin:
         # task is genuinely done lets the cursor (advanced atomically by
         # claim_unseen_events_for_sub) handle dedup, and any retry-loop
         # event reaches the user.
-        # Keep a process-local mirror for logging, while the durable event
-        # ledger enforces the retry ceiling across gateway restarts.
-        MAX_DELIVERY_ATTEMPTS = 3
+        # Retry counts are process-local but bounded. Durable failed/delivered
+        # events expose the terminal state; the cursor prevents an endless
+        # notification loop when an adapter or destination stays broken.
         sub_fail_counts: dict[tuple, int] = getattr(
             self, "_kanban_sub_fail_counts", {}
         )
@@ -308,6 +328,26 @@ class GatewayKanbanWatchersMixin:
                     task = d["task"]
                     board_slug = d.get("board")
                     platform_str = (sub["platform"] or "").lower()
+                    events = [
+                        ev for ev in d["events"]
+                        if ev.kind != "control_needs_max"
+                        or _matches_persisted_delivery_origin(task, sub)
+                    ]
+                    if not events:
+                        # A NEEDS_MAX event may be visible to legacy/home
+                        # subscriptions, but only the task's persisted exact
+                        # origin owns delivery. Advance the other cursors
+                        # silently so they cannot duplicate the Max message.
+                        await asyncio.to_thread(
+                            self._kanban_advance, sub, d["cursor"], board_slug,
+                            d.get("claim_token"),
+                        )
+                        continue
+                    d["events"] = events
+                    sub_route_key = (
+                        sub["task_id"], sub["platform"],
+                        sub["chat_id"], sub.get("thread_id") or "",
+                    )
                     try:
                         plat = _Platform(platform_str)
                     except ValueError:
@@ -330,18 +370,37 @@ class GatewayKanbanWatchersMixin:
                     # (or default) genuinely has no adapter for the platform.
                     adapter = self._authorization_adapter(plat, sub_profile or None)
                     if adapter is None:
-                        logger.debug(
-                            "kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
-                            platform_str, sub["task_id"],
-                        )
+                        event_ids = [ev.id for ev in events]
+                        sub_key = (*sub_route_key, event_ids[0])
                         await asyncio.to_thread(
-                            self._kanban_rewind,
-                            sub,
-                            d["cursor"],
-                            d.get("old_cursor", 0),
-                            board_slug,
-                            d.get("claim_token"),
+                            self._kanban_record_delivery,
+                            sub, event_ids, False, "adapter unavailable", board_slug,
                         )
+                        fails = await asyncio.to_thread(
+                            self._kanban_delivery_failure_count,
+                            sub, event_ids[0], board_slug,
+                        )
+                        sub_fail_counts[sub_key] = fails
+                        if fails >= _KANBAN_NOTIFY_MAX_ATTEMPTS:
+                            logger.warning(
+                                "kanban notifier: adapter %s unavailable for %s; "
+                                "bounded retries exhausted after %d attempts",
+                                platform_str, sub["task_id"], fails,
+                            )
+                            await asyncio.to_thread(
+                                self._kanban_advance, sub, events[0].id, board_slug,
+                                d.get("claim_token"),
+                            )
+                            sub_fail_counts.pop(sub_key, None)
+                        else:
+                            await asyncio.to_thread(
+                                self._kanban_rewind,
+                                sub,
+                                d["cursor"],
+                                d.get("old_cursor", 0),
+                                board_slug,
+                                d.get("claim_token"),
+                            )
                         continue
                     delivery_kinds = {event.kind for event in d["events"]}
                     delivered_event_ids: list[int] = []
@@ -384,10 +443,7 @@ class GatewayKanbanWatchersMixin:
                         metadata: dict[str, Any] = {}
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
-                        sub_key = (
-                            sub["task_id"], sub["platform"],
-                            sub["chat_id"], sub.get("thread_id") or "",
-                        )
+                        sub_key = (*sub_route_key, ev.id)
                         try:
                             await adapter.send(
                                 sub["chat_id"], msg, metadata=metadata,
@@ -427,13 +483,28 @@ class GatewayKanbanWatchersMixin:
                                 self._kanban_record_delivery,
                                 sub, [ev.id], False, str(exc), board_slug,
                             )
+                            fails = await asyncio.to_thread(
+                                self._kanban_delivery_failure_count,
+                                sub, ev.id, board_slug,
+                            )
                             sub_fail_counts[sub_key] = fails
-                            if fails < MAX_DELIVERY_ATTEMPTS:
+                            if fails >= _KANBAN_NOTIFY_MAX_ATTEMPTS:
+                                logger.warning(
+                                    "kanban notifier: send failed for %s on %s; "
+                                    "bounded retries exhausted after %d attempts: %s",
+                                    sub["task_id"], platform_str, fails, exc,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_advance,
+                                    sub, ev.id, board_slug, d.get("claim_token"),
+                                )
+                                sub_fail_counts.pop(sub_key, None)
+                            else:
                                 logger.warning(
                                     "kanban notifier: send failed for %s on %s "
                                     "(retryable attempt %d/%d): %s",
                                     sub["task_id"], platform_str, fails,
-                                    MAX_DELIVERY_ATTEMPTS, exc,
+                                    _KANBAN_NOTIFY_MAX_ATTEMPTS, exc,
                                 )
                                 await asyncio.to_thread(
                                     self._kanban_rewind,
@@ -441,16 +512,6 @@ class GatewayKanbanWatchersMixin:
                                     d["cursor"],
                                     d.get("old_cursor", 0),
                                     board_slug,
-                                    d.get("claim_token"),
-                                )
-                            else:
-                                logger.error(
-                                    "kanban notifier: send failed for %s on %s "
-                                    "after %d attempts; automatic retries are exhausted: %s",
-                                    sub["task_id"], platform_str, fails, exc,
-                                )
-                                await asyncio.to_thread(
-                                    self._kanban_advance, sub, d["cursor"], board_slug,
                                     d.get("claim_token"),
                                 )
                             break
@@ -582,6 +643,7 @@ class GatewayKanbanWatchersMixin:
                 platform=sub["platform"],
                 chat_id=sub["chat_id"],
                 thread_id=sub.get("thread_id") or "",
+                notifier_profile=sub.get("notifier_profile") or "",
                 delivered=delivered,
                 error=error,
             )
@@ -593,10 +655,52 @@ class GatewayKanbanWatchersMixin:
                     platform=sub["platform"],
                     chat_id=sub["chat_id"],
                     thread_id=sub.get("thread_id") or "",
+                    notifier_profile=sub.get("notifier_profile") or "",
                 )
             return 0
         finally:
             conn.close()
+
+    def _kanban_delivery_failure_count(
+        self,
+        sub: dict,
+        event_id: int,
+        board: Optional[str] = None,
+    ) -> int:
+        """Count durable failures for one semantic event and exact route."""
+        from hermes_cli import kanban_db as _kb
+
+        expected_fingerprint = hashlib.sha256(
+            str(sub["chat_id"]).encode()
+        ).hexdigest()[:12]
+        conn = _kb.connect(board=board)
+        try:
+            rows = conn.execute(
+                "SELECT payload FROM task_events "
+                "WHERE task_id=? AND kind='notification_delivery_failed'",
+                (sub["task_id"],),
+            ).fetchall()
+        finally:
+            conn.close()
+        failures = 0
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                int(payload.get("event_id") or 0) == int(event_id)
+                and str(payload.get("platform") or "").lower()
+                == str(sub["platform"] or "").lower()
+                and str(payload.get("chat_id_fingerprint") or "")
+                == expected_fingerprint
+                and str(payload.get("thread_id") or "")
+                == str(sub.get("thread_id") or "")
+                and str(payload.get("notifier_profile") or "")
+                == str(sub.get("notifier_profile") or "")
+            ):
+                failures += 1
+        return failures
 
     async def _deliver_kanban_artifacts(
         self,

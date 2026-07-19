@@ -90,6 +90,19 @@
   const COLUMN_ORDER = [
     "triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done",
   ];
+  function manualControlsSuppressed(task) {
+    return !!(task && task.control_state && task.control_state.manual_controls_suppressed);
+  }
+  function eligibleSelectedIds(boardData, selectedIds) {
+    const ids = [];
+    if (!boardData || !boardData.columns) return ids;
+    for (const col of boardData.columns) {
+      for (const task of col.tasks || []) {
+        if (selectedIds.has(task.id) && !manualControlsSuppressed(task)) ids.push(task.id);
+      }
+    }
+    return ids;
+  }
   // English fallback dictionaries — used when the i18n catalog is missing
   // a key, and as defaults for the get*() helpers below so callers running
   // outside any React component (where there's no `t`) still get sane text.
@@ -776,10 +789,11 @@
       ) return;
       const confirmMsg = DESTRUCTIVE_TRANSITIONS[newStatus];
       if (confirmMsg && !window.confirm(confirmMsg)) return;
-      if (selectedIds.size === 0) return;
-      const patch = withCompletionSummary({ status: newStatus }, selectedIds.size);
+      const ids = eligibleSelectedIds(filteredBoard, selectedIds);
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const patch = withCompletionSummary({ status: newStatus }, ids.length);
       if (!patch) return;
-      const ids = Array.from(selectedIds);
       // Optimistic UI: remove selected from all columns and prepend to target.
       setBoardData(function (b) {
         if (!b) return b;
@@ -787,7 +801,7 @@
         const columns = b.columns.map(function (col) {
           const kept = [];
           for (const t of col.tasks) {
-            if (selectedIds.has(t.id)) moved.push(Object.assign({}, t, { status: newStatus }));
+            if (idSet.has(t.id)) moved.push(Object.assign({}, t, { status: newStatus }));
             else kept.push(t);
           }
           return Object.assign({}, col, { tasks: kept });
@@ -813,10 +827,10 @@
         loadBoard();
       }).catch(function (err) {
         setError(`Move failed: ${err.message || err}`);
-        setFailedIds(new Set(selectedIds));
+        setFailedIds(idSet);
         loadBoard();
       });
-    }, [selectedIds, loadBoard, board, boardData]);
+    }, [selectedIds, filteredBoard, loadBoard, board, boardData]);
 
     const createTask = useCallback(function (body) {
       return SDK.fetchJSON(withBoard(`${API}/tasks`, board), {
@@ -862,7 +876,9 @@
         if (!filteredBoard || !filteredBoard.columns) return next;
         const order = [];
         for (const col of filteredBoard.columns) {
-          for (const t of col.tasks || []) order.push(t.id);
+          for (const t of col.tasks || []) {
+            if (!manualControlsSuppressed(t)) order.push(t.id);
+          }
         }
         const anchor = lastSelectedId;
         if (!anchor || anchor === toId) {
@@ -887,7 +903,9 @@
       if (!filteredBoard || !filteredBoard.columns) return;
       const next = new Set();
       for (const col of filteredBoard.columns) {
-        for (const t of col.tasks || []) next.add(t.id);
+        for (const t of col.tasks || []) {
+          if (!manualControlsSuppressed(t)) next.add(t.id);
+        }
       }
       setSelectedIds(next);
       if (next.size > 0) {
@@ -900,23 +918,30 @@
       if (!filteredBoard || !filteredBoard.columns) return;
       const col = filteredBoard.columns.find(function (c) { return c.name === columnName; });
       if (!col) return;
-      const allSelected = col.tasks && col.tasks.length > 0 && col.tasks.every(function (t) { return selectedIds.has(t.id); });
+      const eligible = (col.tasks || []).filter(function (task) {
+        return !manualControlsSuppressed(task);
+      });
+      const allSelected = eligible.length > 0 && eligible.every(function (task) {
+        return selectedIds.has(task.id);
+      });
       const next = new Set(selectedIds);
       if (allSelected) {
-        for (const t of col.tasks || []) next.delete(t.id);
+        for (const task of eligible) next.delete(task.id);
       } else {
-        for (const t of col.tasks || []) next.add(t.id);
+        for (const task of eligible) next.add(task.id);
       }
       setSelectedIds(next);
-      if (col.tasks && col.tasks.length > 0) setLastSelectedId(col.tasks[0].id);
+      if (eligible.length > 0) setLastSelectedId(eligible[0].id);
     }, [filteredBoard, selectedIds]);
 
     const applyBulk = useCallback(function (patch, confirmMsg) {
-      if (selectedIds.size === 0) return;
+      const ids = eligibleSelectedIds(filteredBoard, selectedIds);
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
       if (confirmMsg && !window.confirm(confirmMsg)) return;
-      const finalPatch = withCompletionSummary(patch, selectedIds.size, t);
+      const finalPatch = withCompletionSummary(patch, ids.length, t);
       if (!finalPatch) return;
-      const body = Object.assign({ ids: Array.from(selectedIds) }, finalPatch);
+      const body = Object.assign({ ids }, finalPatch);
       // Optimistic UI for status moves (same pattern as moveSelected).
       if (finalPatch.status) {
         setBoardData(function (b) {
@@ -925,7 +950,7 @@
           const columns = b.columns.map(function (col) {
             const kept = [];
             for (const t of col.tasks) {
-              if (selectedIds.has(t.id)) moved.push(Object.assign({}, t, { status: finalPatch.status }));
+              if (idSet.has(t.id)) moved.push(Object.assign({}, t, { status: finalPatch.status }));
               else kept.push(t);
             }
             return Object.assign({}, col, { tasks: kept });
@@ -956,10 +981,10 @@
         })
         .catch(function (e) {
           setError(String(e.message || e));
-          setFailedIds(new Set(selectedIds));
+          setFailedIds(idSet);
           loadBoard();
         });
-    }, [selectedIds, loadBoard, board, t]);
+    }, [selectedIds, filteredBoard, loadBoard, board, t]);
 
     // --- board switching ----------------------------------------------------
     const switchBoard = useCallback(function (nextSlug) {
@@ -2502,6 +2527,22 @@
     };
 
     const lanes = useMemo(function () {
+      if (props.column.name === "blocked") {
+        const agentOwned = [];
+        const maxOwned = [];
+        const other = [];
+        for (const task of props.column.tasks) {
+          const control = task.control_state;
+          if (control && String(control.effective_state || "").startsWith("AGENT")) agentOwned.push(task);
+          else if (control && control.next_action_owner === "Max") maxOwned.push(task);
+          else other.push(task);
+        }
+        return [
+          { assignee: "Agent-owned review — no Max action", tasks: agentOwned },
+          { assignee: "Max action required", tasks: maxOwned },
+          { assignee: "Other blockers", tasks: other },
+        ].filter(function (lane) { return lane.tasks.length > 0; });
+      }
       if (!props.laneByProfile || props.column.name !== "running") return null;
       const byProfile = {};
       for (const tk of props.column.tasks) {
@@ -2545,6 +2586,9 @@
     const colLabel = reviewLanes
       ? tx(t, "columnLabels.reviewOwnership", "Review ownership")
       : getColumnLabel(t, props.column.name);
+    const eligibleTasks = props.column.tasks.filter(function (task) {
+      return !manualControlsSuppressed(task);
+    });
 
     return h("div", {
       ref: colRef,
@@ -2559,16 +2603,16 @@
     },
       h("div", { className: "hermes-kanban-column-header",
                  title: colHelp || "" },
-        h(Checkbox, {
+        eligibleTasks.length > 0 ? h(Checkbox, {
           className: "hermes-kanban-col-check",
           title: "Select all tasks in this column",
           "aria-label": `Select all tasks in ${colLabel || props.column.name}`,
-          checked: props.column.tasks.length > 0 && props.column.tasks.every(function (t) { return props.selectedIds.has(t.id); }),
+          checked: eligibleTasks.every(function (task) { return props.selectedIds.has(task.id); }),
           onCheckedChange: function () {
             if (props.selectAllInColumn) props.selectAllInColumn(props.column.name);
           },
           onClick: function (e) { e.stopPropagation(); },
-        }),
+        }) : null,
         h("span", { className: cn("hermes-kanban-dot", COLUMN_DOT[props.column.name]) }),
         h("span", { className: "hermes-kanban-column-label" },
           colLabel || props.column.name),
@@ -2716,12 +2760,14 @@
   function TaskCard(props) {
     const { t: i18n } = useI18n();
     const t = props.task;
+    const control = t.control_state || null;
+    const manualControlsSuppressed = !!(control && control.manual_controls_suppressed);
     const cardRef = useRef(null);
 
     useEffect(function () {
-      if (isAgentOwnedReviewTask(t)) return undefined;
+      if (manualControlsSuppressed) return undefined;
       return attachTouchDrag(cardRef.current, t.id);
-    }, [t.id, t.reviewOwnership && t.reviewOwnership.nextActionOwner]);
+    }, [t.id, manualControlsSuppressed]);
 
     const handleDragStart = function (e) {
       e.dataTransfer.setData(MIME_TASK, t.id);
@@ -2740,12 +2786,20 @@
     };
     const handleClick = function (e) {
       if (e.shiftKey) {
+        if (manualControlsSuppressed) {
+          props.onOpen(t.id);
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (props.toggleRange) props.toggleRange(t.id);
         return;
       }
       if (e.ctrlKey || e.metaKey) {
+        if (manualControlsSuppressed) {
+          props.onOpen(t.id);
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         props.toggleSelected(t.id, true);
@@ -2782,18 +2836,18 @@
         props.draggingSource ? "hermes-kanban-card--dragging-source" : "",
         stalenessClass(t),
       ),
-      draggable: !agentOwnedReview,
+      draggable: !manualControlsSuppressed,
       tabIndex: 0,
       role: "button",
-      "aria-label": `${t.title || "untitled"} — ${t.id} — ${t.status}`,
-      onDragStart: handleDragStart,
+      "aria-label": `${t.title || "untitled"} — ${t.id} — ${control ? control.label : t.status}`,
+      onDragStart: manualControlsSuppressed ? undefined : handleDragStart,
       onClick: handleClick,
       onKeyDown: handleKeyDown,
     },
       h(Card, null,
         h(CardContent, { className: "hermes-kanban-card-content" },
           h("div", { className: "hermes-kanban-card-row" },
-            h("label", {
+            manualControlsSuppressed ? null : h("label", {
               className: "hermes-kanban-card-check-wrap",
               title: tx(i18n, "selectForBulk", "Select for bulk actions"),
               onClick: function (e) { e.stopPropagation(); },
@@ -2826,6 +2880,13 @@
             t.priority > 0
               ? h(Badge, { className: "hermes-kanban-priority",
                            title: `Priority ${t.priority}. Higher-priority tasks are claimed first by the dispatcher.` }, `P${t.priority}`)
+              : null,
+            control
+              ? h(Badge, {
+                  variant: "outline",
+                  className: "hermes-kanban-control-badge",
+                  title: `${control.label}. Next action: ${control.next_action_owner}.`,
+                }, control.label)
               : null,
             t.tenant
               ? h(Badge, { variant: "outline", className: "hermes-kanban-tag",
@@ -3563,7 +3624,10 @@
             }, t.title || tx(i18n, "untitled", "(untitled)")),
       ),
       h("div", { className: "hermes-kanban-drawer-meta" },
-        h(MetaRow, { label: tx(i18n, "status", "Status"), value: t.status }),
+        h(MetaRow, {
+          label: tx(i18n, "status", "Status"),
+          value: t.control_state ? t.control_state.label : t.status,
+        }),
         h(AssigneeEditor, { task: t, onPatch: props.onPatch }),
         h(PriorityEditor, { task: t, onPatch: props.onPatch }),
         t.tenant ? h(MetaRow, { label: tx(i18n, "tenant", "Tenant"), value: t.tenant }) : null,
@@ -3583,16 +3647,21 @@
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
       ),
-      h(ReviewOwnershipPanel, {
+      t.control_state ? h(ControlStatePanel, {
+        control: t.control_state,
+        onOpenTask: props.onOpenTask,
+      }) : h(ReviewOwnershipPanel, {
         review: t.reviewOwnership,
         onOpenTask: props.onOpenTask,
       }),
-      h(StatusActions, {
-        task: t,
-        onPatch: props.onPatch,
-        onSpecify: props.onSpecify,
-        onDecompose: props.onDecompose,
-      }),
+      !(t.control_state && t.control_state.manual_controls_suppressed)
+        ? h(StatusActions, {
+            task: t,
+            onPatch: props.onPatch,
+            onSpecify: props.onSpecify,
+            onDecompose: props.onDecompose,
+          })
+        : null,
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,
@@ -3877,6 +3946,41 @@
     return h("div", { className: "hermes-kanban-meta-row" },
       h("span", { className: "hermes-kanban-meta-label" }, props.label),
       h("span", { className: "hermes-kanban-meta-value" }, props.value),
+    );
+  }
+
+  function ControlStatePanel(props) {
+    const control = props.control;
+    if (!control) return null;
+    const continuation = control.linked_continuation;
+    const notification = control.notification || {};
+    return h("div", {
+      className: cn(
+        "hermes-kanban-control-state",
+        control.effective_state && control.effective_state.indexOf("AGENT_") === 0
+          ? "hermes-kanban-control-state--agent"
+          : "hermes-kanban-control-state--human",
+      ),
+    },
+      h("div", { className: "hermes-kanban-control-state-label" }, control.label),
+      h(MetaRow, { label: "Next action owner", value: control.next_action_owner }),
+      h(MetaRow, { label: "Safe reason", value: control.reason }),
+      h(MetaRow, { label: "ACTION REQUIRED", value: control.action_required }),
+      continuation ? h("div", { className: "hermes-kanban-control-continuation" },
+        h("span", null,
+          `Linked continuation: ${continuation.id} · ${continuation.status}`),
+        props.onOpenTask ? h("button", {
+          type: "button",
+          className: "hermes-kanban-edit-link",
+          onClick: function () { props.onOpenTask(continuation.id); },
+        }, "Open") : null,
+      ) : null,
+      notification.status !== "not_applicable" ? h(MetaRow, {
+        label: "Exact-origin notification",
+        value: notification.thread_scoped
+          ? `${notification.status} · exact thread`
+          : notification.status,
+      }) : null,
     );
   }
 

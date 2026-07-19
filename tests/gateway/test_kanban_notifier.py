@@ -241,7 +241,7 @@ def test_protocol_violation_is_silent_until_one_needs_max_decision(tmp_path, mon
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
     assert len(adapter.sent) == 1
-    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
+    assert adapter.sent[0]["text"].startswith("🚨 ACTION REQUIRED")
     assert tid not in adapter.sent[0]["text"]
     assert "ACTION REQUIRED" in adapter.sent[0]["text"]
     assert adapter.sent[0]["chat_id"] == "-100-test"
@@ -514,7 +514,7 @@ def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_pat
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
     assert len(adapter.sent) == 1
-    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
+    assert adapter.sent[0]["text"].startswith("🚨 ACTION REQUIRED")
 
 
 def test_agent_owned_review_is_silent(tmp_path, monkeypatch):
@@ -587,7 +587,7 @@ def test_needs_max_delivers_once_only_to_persisted_origin(tmp_path, monkeypatch)
     assert len(adapter.sent) == 1
     assert adapter.sent[0]["chat_id"] == "exact-chat"
     assert adapter.sent[0]["metadata"] == {"thread_id": "exact-topic"}
-    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
+    assert adapter.sent[0]["text"].startswith("🚨 ACTION REQUIRED")
 
 
 def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypatch):

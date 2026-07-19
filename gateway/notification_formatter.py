@@ -141,7 +141,7 @@ def format_kanban_blocked(reason: object) -> str:
     else:
         action = "Review the task in the Hermes dashboard and provide the missing decision."
     return _render(
-        "⛔ BLOCKED",
+        "🚨 ACTION REQUIRED",
         (
             ("WHAT HAPPENED", safe_reason),
             ("WHAT CHANGED", ["No completion was recorded."]),

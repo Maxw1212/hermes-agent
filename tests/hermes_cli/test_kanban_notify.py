@@ -226,8 +226,7 @@ async def test_notifier_raw_abnormal_events_wait_for_final_control_decision(kind
 
     # Raw retry noise is silent; one final control decision is delivered.
     fake_adapter.send.assert_called_once()
-    assert "⛔ BLOCKED" in fake_adapter.send.call_args[0][1]
-    assert "ACTION REQUIRED" in fake_adapter.send.call_args[0][1]
+    assert fake_adapter.send.call_args[0][1].startswith("🚨 ACTION REQUIRED")
 
     # ...but the subscription survives so a respawn-then-same-event cycle
     # reaches the user too. The cursor (last_event_id) advanced inside
@@ -330,7 +329,7 @@ async def test_notifier_second_needs_max_decision_delivers(kanban_home):
             timeout=10.0,
         )
 
-    blocked_deliveries = [m for m in delivered_msgs if "⛔ BLOCKED" in m]
+    blocked_deliveries = [m for m in delivered_msgs if m.startswith("🚨 ACTION REQUIRED")]
     assert "second decision" not in blocked_deliveries[0]
     assert "second decision" in blocked_deliveries[1]
     assert len(blocked_deliveries) == 2, (

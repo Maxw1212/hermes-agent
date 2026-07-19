@@ -50,7 +50,7 @@ Next steps / action required
 
 def test_blocked_has_plain_issue_change_boundary_and_exact_action():
     message = format_kanban_blocked("Approve the external gateway restart before activation.")
-    _assert_required_sections(message, heading="⛔ BLOCKED")
+    _assert_required_sections(message, heading="🚨 ACTION REQUIRED")
     assert "No completion was recorded." in message
     assert "Resolve this blocker: Approve the external gateway restart" in message
     assert "Until then, the task remains blocked." in message

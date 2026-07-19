@@ -87,25 +87,31 @@
   }
 
   // Order matches BOARD_COLUMNS in plugin_api.py.
-  const COLUMN_ORDER = ["triage", "todo", "ready", "running", "blocked", "done"];
+  const COLUMN_ORDER = [
+    "triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done",
+  ];
   // English fallback dictionaries — used when the i18n catalog is missing
   // a key, and as defaults for the get*() helpers below so callers running
   // outside any React component (where there's no `t`) still get sane text.
   const FALLBACK_COLUMN_LABEL = {
     triage: "Triage",
     todo: "Todo",
+    scheduled: "Scheduled",
     ready: "Ready",
     running: "In Progress",
     blocked: "Blocked",
+    review: "Review",
     done: "Done",
     archived: "Archived",
   };
   const FALLBACK_COLUMN_HELP = {
     triage: "Raw ideas — a specifier will flesh out the spec",
     todo: "Waiting on dependencies or unassigned",
+    scheduled: "Waiting for its scheduled dispatch time",
     ready: "Dependencies satisfied; assign a profile to dispatch",
     running: "Claimed by a worker — in-flight",
     blocked: "Worker asked for human input",
+    review: "Awaiting verification or a human decision",
     done: "Completed",
     archived: "Archived",
   };
@@ -154,9 +160,11 @@
   const COLUMN_DOT = {
     triage: "hermes-kanban-dot-triage",
     todo: "hermes-kanban-dot-todo",
+    scheduled: "hermes-kanban-dot-todo",
     ready: "hermes-kanban-dot-ready",
     running: "hermes-kanban-dot-running",
     blocked: "hermes-kanban-dot-blocked",
+    review: "hermes-kanban-dot-review",
     done: "hermes-kanban-dot-done",
     archived: "hermes-kanban-dot-archived",
   };
@@ -716,6 +724,13 @@
 
     // --- actions ------------------------------------------------------------
     const moveTask = useCallback(function (taskId, newStatus) {
+      if (
+        isAgentOwnedReviewTask(findBoardTask(boardData, taskId))
+        && newStatus !== "done"
+        && newStatus !== "archived"
+      ) {
+        return;
+      }
       const confirmMsg = getDestructiveConfirm(t, newStatus);
       if (confirmMsg && !window.confirm(confirmMsg)) return;
       const patch = withCompletionSummary({ status: newStatus }, 1, t);
@@ -744,7 +759,7 @@
         setError(tx(t, "moveFailed", "Move failed: ") + parseApiErrorMessage(err));
         loadBoard();
       });
-    }, [loadBoard, board, t]);
+    }, [loadBoard, board, boardData, t]);
 
     const clearSelected = useCallback(function () {
       setSelectedIds(new Set());
@@ -752,6 +767,13 @@
       setFailedIds(new Set());
     }, []);
     const moveSelected = useCallback(function (newStatus) {
+      if (
+        newStatus !== "done"
+        && newStatus !== "archived"
+        && Array.from(selectedIds).some(function (id) {
+          return isAgentOwnedReviewTask(findBoardTask(boardData, id));
+        })
+      ) return;
       const confirmMsg = DESTRUCTIVE_TRANSITIONS[newStatus];
       if (confirmMsg && !window.confirm(confirmMsg)) return;
       if (selectedIds.size === 0) return;
@@ -794,7 +816,7 @@
         setFailedIds(new Set(selectedIds));
         loadBoard();
       });
-    }, [selectedIds, loadBoard, board]);
+    }, [selectedIds, loadBoard, board, boardData]);
 
     const createTask = useCallback(function (body) {
       return SDK.fetchJSON(withBoard(`${API}/tasks`, board), {
@@ -1063,6 +1085,11 @@
         }),
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
+         hasAgentOwnedReview: boardData.columns.some(function (col) {
+           return col.tasks.some(function (task) {
+             return selectedIds.has(task.id) && isAgentOwnedReviewTask(task);
+           });
+         }),
          assignees: (boardData && boardData.assignees) || [],
          onApply: applyBulk,
          onClear: clearSelected,
@@ -2125,28 +2152,28 @@
     return h("div", { className: "hermes-kanban-bulk" },
       h("span", { className: "hermes-kanban-bulk-count" },
         `${props.count} ${tx(t, "selected", "selected")}`),
-      h(Button, {
-        onClick: function () { props.onApply({ status: "todo" }); },
-        size: "sm",
-        title: "Move selected tasks to Todo.",
-      }, "→ todo"),
-      h(Button, {
-        onClick: function () { props.onApply({ status: "ready" }); },
-        size: "sm",
-        title: "Move selected tasks to Ready. Ready tasks are picked up by the dispatcher on the next tick.",
-      }, "→ ready"),
-      h(Button, {
-        onClick: function () { props.onApply({ status: "blocked" },
-          `Block ${props.count} task(s)?`); },
-        size: "sm",
-        title: "Block selected tasks. Releases any active claims.",
-      }, "Block"),
-      h(Button, {
-        onClick: function () { props.onApply({ status: "ready" },
-          `Unblock ${props.count} task(s)?`); },
-        size: "sm",
-        title: "Unblock selected tasks (promote to Ready).",
-      }, "Unblock"),
+      props.hasAgentOwnedReview ? null : h(Button, {
+          onClick: function () { props.onApply({ status: "todo" }); },
+          size: "sm",
+          title: "Move selected tasks to Todo.",
+        }, "→ todo"),
+      props.hasAgentOwnedReview ? null : h(Button, {
+          onClick: function () { props.onApply({ status: "ready" }); },
+          size: "sm",
+          title: "Move selected tasks to Ready. Ready tasks are picked up by the dispatcher on the next tick.",
+        }, "→ ready"),
+      props.hasAgentOwnedReview ? null : h(Button, {
+          onClick: function () { props.onApply({ status: "blocked" },
+            `Block ${props.count} task(s)?`); },
+          size: "sm",
+          title: "Block selected tasks. Releases any active claims.",
+        }, "Block"),
+      props.hasAgentOwnedReview ? null : h(Button, {
+          onClick: function () { props.onApply({ status: "ready" },
+            `Unblock ${props.count} task(s)?`); },
+          size: "sm",
+          title: "Unblock selected tasks (promote to Ready).",
+        }, "Unblock"),
       h(Button, {
         onClick: function () {
           props.onApply({ status: "done" },
@@ -2486,8 +2513,38 @@
       });
     }, [props.column, props.laneByProfile]);
 
-    const colHelp = getColumnHelp(t, props.column.name);
-    const colLabel = getColumnLabel(t, props.column.name);
+    const reviewLanes = useMemo(function () {
+      if (props.column.name !== "blocked") return null;
+      const grouped = {};
+      let hasProjectedReview = false;
+      for (const tk of props.column.tasks) {
+        const review = tk.reviewOwnership || {};
+        const state = review.effectiveState || "blocked_other";
+        if (review.effectiveState) hasProjectedReview = true;
+        (grouped[state] = grouped[state] || []).push(tk);
+      }
+      if (!hasProjectedReview) return null;
+      return Object.keys(REVIEW_STATE_LABELS)
+        .filter(function (state) { return grouped[state] && grouped[state].length; })
+        .map(function (state) {
+          const review = grouped[state][0].reviewOwnership || {};
+          return {
+            state: state,
+            label: REVIEW_STATE_LABELS[state],
+            owner: review.nextActionOwner === "agent"
+              ? "Hermes owns the next action"
+              : "Max owns the next action",
+            tasks: grouped[state],
+          };
+        });
+    }, [props.column]);
+
+    const colHelp = reviewLanes
+      ? tx(t, "columnHelp.reviewOwnership", "Grouped by next-action owner and effective review state")
+      : getColumnHelp(t, props.column.name);
+    const colLabel = reviewLanes
+      ? tx(t, "columnLabels.reviewOwnership", "Review ownership")
+      : getColumnLabel(t, props.column.name);
 
     return h("div", {
       ref: colRef,
@@ -2540,7 +2597,33 @@
       h("div", { className: "hermes-kanban-column-body" },
         props.column.tasks.length === 0
           ? h("div", { className: "hermes-kanban-empty" }, tx(t, "noTasks", "— no tasks —"))
-          : lanes
+          : reviewLanes
+            ? reviewLanes.map(function (lane) {
+                return h("section", {
+                  key: lane.state,
+                  className: "hermes-kanban-review-lane",
+                  "data-review-state": lane.state,
+                },
+                  h("div", { className: "hermes-kanban-review-lane-head" },
+                    h("span", { className: "hermes-kanban-review-lane-name" }, lane.label),
+                    h("span", { className: "hermes-kanban-review-lane-owner" }, lane.owner),
+                    h("span", { className: "hermes-kanban-lane-count" }, lane.tasks.length),
+                  ),
+                  lane.tasks.map(function (tk) {
+                    return h(TaskCard, {
+                      key: tk.id, task: tk,
+                      selected: props.selectedIds.has(tk.id),
+                      failed: props.failedIds && props.failedIds.has(tk.id),
+                      draggingTaskId: props.draggingTaskId,
+                      draggingSource: props.draggingTaskId && props.selectedIds.has(props.draggingTaskId) && props.selectedIds.size > 1 && props.selectedIds.has(tk.id),
+                      toggleSelected: props.toggleSelected,
+                      toggleRange: props.toggleRange,
+                      onOpen: props.onOpen,
+                    });
+                  }),
+                );
+              })
+            : lanes
             ? lanes.map(function (lane) {
                 return h("div", { key: lane.assignee, className: "hermes-kanban-lane" },
                   h("div", { className: "hermes-kanban-lane-head" },
@@ -2602,14 +2685,43 @@
     return "";
   }
 
+  const REVIEW_STATE_LABELS = {
+    agent_review_queued: "Agent review queued",
+    agent_review_in_progress: "Agent review in progress",
+    waiting_for_max_review: "Waiting for Max review",
+    blocked_access_credentials: "Blocked: access or credentials",
+    blocked_protected_approval: "Blocked: protected approval",
+    blocked_other: "Blocked",
+  };
+
+  function reviewStateLabel(review) {
+    return review && REVIEW_STATE_LABELS[review.effectiveState]
+      ? REVIEW_STATE_LABELS[review.effectiveState]
+      : "";
+  }
+
+  function isAgentOwnedReviewTask(task) {
+    return !!(task && task.reviewOwnership && task.reviewOwnership.nextActionOwner === "agent");
+  }
+
+  function findBoardTask(board, taskId) {
+    if (!board || !board.columns) return null;
+    for (const column of board.columns) {
+      const match = (column.tasks || []).find(function (task) { return task.id === taskId; });
+      if (match) return match;
+    }
+    return null;
+  }
+
   function TaskCard(props) {
     const { t: i18n } = useI18n();
     const t = props.task;
     const cardRef = useRef(null);
 
     useEffect(function () {
+      if (isAgentOwnedReviewTask(t)) return undefined;
       return attachTouchDrag(cardRef.current, t.id);
-    }, [t.id]);
+    }, [t.id, t.reviewOwnership && t.reviewOwnership.nextActionOwner]);
 
     const handleDragStart = function (e) {
       e.dataTransfer.setData(MIME_TASK, t.id);
@@ -2656,6 +2768,9 @@
 
     const progress = t.progress;
     const needsAssignee = t.status === "ready" && !t.assignee;
+    const review = t.reviewOwnership || { effectiveState: null };
+    const reviewLabel = reviewStateLabel(review);
+    const agentOwnedReview = review.nextActionOwner === "agent";
 
     return h("div", {
       ref: cardRef,
@@ -2667,7 +2782,7 @@
         props.draggingSource ? "hermes-kanban-card--dragging-source" : "",
         stalenessClass(t),
       ),
-      draggable: true,
+      draggable: !agentOwnedReview,
       tabIndex: 0,
       role: "button",
       "aria-label": `${t.title || "untitled"} — ${t.id} — ${t.status}`,
@@ -2732,9 +2847,34 @@
                   title: tx(i18n, "needsAssigneeHint", "Dependencies are satisfied, but the dispatcher skips this task until you assign a profile."),
                 }, tx(i18n, "needsAssignee", "Needs assignee"))
               : null,
+            reviewLabel
+              ? h(Badge, {
+                  variant: "outline",
+                  className: cn(
+                    "hermes-kanban-review-chip",
+                    "hermes-kanban-review-chip--" + review.effectiveState,
+                  ),
+                  title: review.safeReason || reviewLabel,
+                }, review.nextActionOwner === "max" ? "! " : "✓ ", reviewLabel)
+              : null,
           ),
           h("div", { className: "hermes-kanban-card-title" },
             t.title || tx(i18n, "untitled", "(untitled)")),
+          reviewLabel
+            ? h("div", { className: "hermes-kanban-card-review" },
+                h("div", null, agentOwnedReview
+                  ? "Hermes owns the next action"
+                  : "Max owns the next action"),
+                review.continuationTaskId
+                  ? h("div", null, "Linked continuation: ", review.continuationTaskId,
+                      " (", review.continuationStatus || "unknown", ")")
+                  : null,
+                h("div", null, "Action required: ", review.actionRequired || "None"),
+                review.nextActionOwner === "max"
+                  ? h("div", null, "Notification: ", review.maxNotificationStatus)
+                  : null,
+              )
+            : null,
           h("div", { className: "hermes-kanban-card-row hermes-kanban-card-meta" },
             t.assignee
               ? h("span", { className: "hermes-kanban-assignee",
@@ -3356,6 +3496,46 @@
     );
   }
 
+  function ReviewOwnershipPanel(props) {
+    const review = props.review || { effectiveState: null };
+    if (!review.effectiveState) return null;
+    const userNeeded = review.nextActionOwner === "max";
+    const label = reviewStateLabel(review);
+    return h("div", {
+      className: cn(
+        "hermes-kanban-review-panel",
+        userNeeded ? "hermes-kanban-review-panel--user" : "",
+      ),
+      role: userNeeded ? "alert" : "status",
+    },
+      h("div", { className: "hermes-kanban-review-panel-head" },
+        h("span", { className: "hermes-kanban-review-panel-icon" }, userNeeded ? "!" : "✓"),
+        h("span", null, label),
+      ),
+      h("div", { className: "hermes-kanban-review-panel-owner" },
+        userNeeded ? "Max owns the next action" : "Hermes owns the next action"),
+      review.safeReason
+        ? h("div", { className: "hermes-kanban-review-panel-reason" }, review.safeReason)
+        : null,
+      review.continuationTaskId
+        ? h("button", {
+            type: "button",
+            className: "hermes-kanban-edit-link",
+            onClick: function () {
+              if (props.onOpenTask) props.onOpenTask(review.continuationTaskId);
+            },
+          }, "Open review task ", review.continuationTaskId,
+             " (", review.continuationStatus || "unknown", ")")
+        : null,
+      h("div", { className: "hermes-kanban-review-panel-action" },
+        "Action required: ", review.actionRequired || "None"),
+      userNeeded
+        ? h("div", { className: "hermes-kanban-review-panel-notification" },
+            "Max notification: ", review.maxNotificationStatus)
+        : null,
+    );
+  }
+
   function TaskDetail(props) {
     const { t: i18n } = useI18n();
     const t = props.data.task;
@@ -3403,6 +3583,10 @@
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
       ),
+      h(ReviewOwnershipPanel, {
+        review: t.reviewOwnership,
+        onOpenTask: props.onOpenTask,
+      }),
       h(StatusActions, {
         task: t,
         onPatch: props.onPatch,
@@ -3931,6 +4115,8 @@
   function StatusActions(props) {
     const { t } = useI18n();
     const task = props.task;
+    const reviewState = (task.reviewOwnership && task.reviewOwnership.effectiveState) || null;
+    const agentOwnedReview = task.reviewOwnership && task.reviewOwnership.nextActionOwner === "agent";
     const [specifyBusy, setSpecifyBusy] = useState(false);
     const [specifyMsg, setSpecifyMsg] = useState(null);
     const [decomposeBusy, setDecomposeBusy] = useState(false);
@@ -4030,18 +4216,19 @@
       h("div", { className: "hermes-kanban-actions" },
         specifyButton,
         decomposeButton,
-        b("→ triage",  { status: "triage" },   task.status !== "triage"),
-        b("→ ready",   { status: "ready" },    task.status !== "ready"),
+        agentOwnedReview ? null : b("→ triage",  { status: "triage" },   task.status !== "triage"),
+        agentOwnedReview ? null : b("→ ready",   { status: "ready" },    task.status !== "ready"),
         // No direct → running button: /tasks/:id PATCH rejects status=running
         // with 400 (issue #19535). Tasks enter running only through the
         // dispatcher's claim_task path, which atomically creates the run row,
         // claim lock, and worker process metadata.
-        b(tx(t, "block", "Block"),     { status: "blocked" },
-          task.status === "running" || task.status === "ready",
+        b(reviewState ? "Request changes / Send back" : tx(t, "block", "Block"),
+          { status: "blocked" },
+          !agentOwnedReview && (task.status === "running" || task.status === "ready" || task.status === "review"),
           getDestructiveConfirm(t, "blocked")),
-        b(tx(t, "unblock", "Unblock"),   { status: "ready" },    task.status === "blocked"),
-        b(tx(t, "complete", "Complete"),  { status: "done" },
-          task.status === "running" || task.status === "ready" || task.status === "blocked",
+        agentOwnedReview ? null : b("Reopen / continue", { status: "ready" }, task.status === "blocked"),
+        b("Complete verified work", { status: "done" },
+          task.status === "running" || task.status === "ready" || task.status === "blocked" || task.status === "review",
           getDestructiveConfirm(t, "done")),
         b(tx(t, "archive", "Archive"),   { status: "archived" }, task.status !== "archived",
           getDestructiveConfirm(t, "archived")),

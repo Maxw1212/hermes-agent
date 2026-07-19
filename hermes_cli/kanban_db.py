@@ -8426,6 +8426,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                         "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
                         (original_id,),
                     )
+                    _ensure_task_delivery_subscription(conn, original_id)
                     _terminal_control_mark_classified(
                         conn, task.id, event, "NEEDS_MAX",
                         original_task_id=original_id, reason=reason,
@@ -8508,6 +8509,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                     "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
                     (task.id,),
                 )
+                _ensure_task_delivery_subscription(conn, task.id)
                 _terminal_control_mark_classified(
                     conn, task.id, event, "NEEDS_MAX", reason=reason,
                     blocker_category=blocker_category,
@@ -8532,6 +8534,7 @@ def terminal_control_tick(conn: sqlite3.Connection) -> TerminalControlResult:
                     "claim_expires=NULL, worker_pid=NULL WHERE id=? AND status!='done'",
                     (task.id,),
                 )
+                _ensure_task_delivery_subscription(conn, task.id)
                 _terminal_control_mark_classified(
                     conn, task.id, event, "NEEDS_MAX", reason=reason,
                     action="invalid_assignee",
@@ -11949,6 +11952,66 @@ def add_notify_sub(
             )
 
 
+def _ensure_task_delivery_subscription(
+    conn: sqlite3.Connection, task_id: str, *, now: Optional[int] = None,
+) -> bool:
+    """Restore a task's exact-origin subscription before control delivery.
+
+    Terminal control is the final owner of NEEDS_MAX delivery. A legacy row or
+    manual unsubscribe must not let it emit that durable event without first
+    restoring the exact platform/chat/thread subscription stored on the task.
+    """
+
+    row = conn.execute(
+        "SELECT delivery_platform, delivery_chat_id, delivery_thread_id, "
+        "delivery_user_id, delivery_profile FROM tasks WHERE id=?",
+        (task_id,),
+    ).fetchone()
+    if not row:
+        return False
+    platform = str(row["delivery_platform"] or "").strip().lower()
+    chat_id = str(row["delivery_chat_id"] or "").strip()
+    if not platform or not chat_id:
+        return False
+    thread_id = str(row["delivery_thread_id"] or "")
+    # A control_needs_max decision has exactly one delivery owner: the task's
+    # persisted origin. Explicit home subscriptions remain useful for ordinary
+    # updates, but retaining them here would fan the same human decision out to
+    # multiple chats/topics. Prune non-origin rows before the durable control
+    # event is appended.
+    conn.execute(
+        "DELETE FROM kanban_notify_subs WHERE task_id=? "
+        "AND NOT (platform=? AND chat_id=? AND thread_id=?)",
+        (task_id, platform, chat_id, thread_id),
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO kanban_notify_subs
+            (task_id, platform, chat_id, thread_id, user_id,
+             notifier_profile, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            task_id,
+            platform,
+            chat_id,
+            thread_id,
+            row["delivery_user_id"],
+            row["delivery_profile"],
+            int(now if now is not None else time.time()),
+        ),
+    )
+    conn.execute(
+        "UPDATE kanban_notify_subs SET user_id=?, notifier_profile=? "
+        "WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=?",
+        (
+            row["delivery_user_id"], row["delivery_profile"], task_id,
+            platform, chat_id, thread_id,
+        ),
+    )
+    return True
+
+
 def list_notify_subs(
     conn: sqlite3.Connection, task_id: Optional[str] = None,
 ) -> list[dict]:
@@ -12080,6 +12143,29 @@ def claim_unseen_events_for_sub(
             ),
             None,
         )
+        if visible_index is not None:
+            visible_event = events[visible_index]
+            if notify_delivery_failure_count(
+                conn,
+                task_id=task_id,
+                event_id=visible_event.id,
+                platform=platform,
+                chat_id=chat_id,
+                thread_id=thread_id,
+            ) >= 3:
+                # The exact route exhausted its durable retry budget. Consume
+                # raw precursor events and the failed decision atomically so a
+                # gateway restart cannot restart the send loop.
+                conn.execute(
+                    "UPDATE kanban_notify_subs SET last_event_id=?, claim_token=NULL, "
+                    "claim_event_id=NULL, claim_expires=NULL WHERE task_id=? "
+                    "AND platform=? AND chat_id=? AND thread_id=? AND last_event_id=?",
+                    (
+                        int(visible_event.id), task_id, platform, chat_id,
+                        thread_id or "", int(old_cursor),
+                    ),
+                )
+                return old_cursor, visible_event.id, None, []
         if visible_index is None:
             claimed_events = events
         else:
@@ -12190,6 +12276,45 @@ def record_notify_delivery(
             if error:
                 payload["error"] = str(error)[:200]
             _append_event(conn, task_id, kind, payload)
+
+
+def notify_delivery_failure_count(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    event_id: int,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+) -> int:
+    """Return durable failed-send attempts for one event and exact route."""
+
+    fingerprint = hashlib.sha256(str(chat_id).encode()).hexdigest()[:12]
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? "
+        "AND kind='notification_delivery_failed' ORDER BY id DESC LIMIT 256",
+        (task_id,),
+    ).fetchall()
+    count = 0
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            payload_event_id = int(payload.get("event_id"))
+        except (TypeError, ValueError):
+            continue
+        if (
+            payload_event_id == int(event_id)
+            and str(payload.get("platform") or "").lower() == str(platform).lower()
+            and str(payload.get("chat_id_fingerprint") or "") == fingerprint
+            and str(payload.get("thread_id") or "") == str(thread_id or "")
+        ):
+            count += 1
+    return count
 
 
 # ---------------------------------------------------------------------------

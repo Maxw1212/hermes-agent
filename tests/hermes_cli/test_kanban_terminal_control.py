@@ -159,6 +159,53 @@ def test_terminal_blocker_taxonomy_is_closed(title, reason, expected):
         assert category in kb.TERMINAL_BLOCKER_CATEGORIES
 
 
+def test_needs_max_restores_exact_origin_subscription_before_event():
+    with kb.connect() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="approve release",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "chat-1",
+                "thread_id": "topic-9",
+                "notifier_profile": "ops",
+            },
+        )
+        kb.remove_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="chat-1",
+            thread_id="topic-9",
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="home-chat",
+            thread_id="home-topic",
+            notifier_profile="default",
+        )
+        kb.block_task(
+            conn,
+            task_id,
+            reason="Need explicit production approval",
+            kind="needs_input",
+        )
+
+        kb.terminal_control_tick(conn)
+
+        subscriptions = kb.list_notify_subs(conn, task_id)
+        assert len(subscriptions) == 1
+        assert subscriptions[0]["platform"] == "telegram"
+        assert subscriptions[0]["chat_id"] == "chat-1"
+        assert subscriptions[0]["thread_id"] == "topic-9"
+        assert subscriptions[0]["notifier_profile"] == "ops"
+        assert _latest_event(conn, task_id, "control_needs_max") is not None
+
+
 def test_invalid_assignee_is_reported_instead_of_creating_continuation(monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: False)
     with kb.connect() as conn:

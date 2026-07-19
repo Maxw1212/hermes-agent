@@ -372,6 +372,48 @@ def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):
     assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["control_complete"]
 
 
+def test_kanban_notifier_failure_retry_ceiling_survives_runner_restarts(tmp_path, monkeypatch):
+    db_path = tmp_path / "bounded-send-failure.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+    adapter = FailingAdapter()
+
+    for _ in range(5):
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert adapter.attempts == 3
+    assert _unseen_terminal_events(tid) == []
+    conn = kb.connect()
+    try:
+        source_event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND kind='control_complete'",
+            (tid,),
+        ).fetchone()["id"]
+        failures = conn.execute(
+            "SELECT COUNT(*) AS count FROM task_events WHERE task_id=? "
+            "AND kind='notification_delivery_failed'",
+            (tid,),
+        ).fetchone()["count"]
+        assert failures == 3
+        assert kb.notify_delivery_failure_count(
+            conn,
+            task_id=tid,
+            event_id=source_event,
+            platform="telegram",
+            chat_id="chat-1",
+        ) == 3
+        assert kb.notify_delivery_failure_count(
+            conn,
+            task_id=tid,
+            event_id=source_event,
+            platform="telegram",
+            chat_id="wrong-chat",
+        ) == 0
+    finally:
+        conn.close()
+
+
 def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_path, monkeypatch):
     """Crash/reclaim churn is silent; only a final control decision is sent."""
     db_path = tmp_path / "redeliver-cycle.db"
@@ -408,6 +450,79 @@ def test_notifier_suppresses_retry_cycle_and_delivers_one_final_decision(tmp_pat
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
     assert len(adapter.sent) == 1
+    assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
+
+
+def test_agent_owned_review_is_silent(tmp_path, monkeypatch):
+    db_path = tmp_path / "agent-review-silent.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        source = kb.create_task(conn, title="review source", assignee="worker")
+        continuation = kb.create_task(conn, title="review continuation", assignee="worker")
+        kb.add_notify_sub(conn, task_id=source, platform="telegram", chat_id="exact-chat")
+        kb.block_task(conn, source, reason="review-required: verify implementation")
+        kb._append_event(
+            conn,
+            source,
+            "remediation_created",
+            {"continuation_task_id": continuation},
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert adapter.sent == []
+
+
+def test_needs_max_delivers_once_only_to_persisted_origin(tmp_path, monkeypatch):
+    db_path = tmp_path / "needs-max-exact-origin.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="approve release",
+            assignee="worker",
+            delivery_required=True,
+            delivery_origin={
+                "platform": "telegram",
+                "chat_id": "exact-chat",
+                "thread_id": "exact-topic",
+            },
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="telegram",
+            chat_id="home-chat",
+            thread_id="home-topic",
+        )
+        kb.block_task(
+            conn,
+            tid,
+            reason="Need explicit production rollout approval",
+            kind="needs_input",
+        )
+        assert kb.terminal_control_tick(conn).needs_max == [tid]
+        subscriptions = kb.list_notify_subs(conn, tid)
+        assert [(s["chat_id"], s["thread_id"]) for s in subscriptions] == [
+            ("exact-chat", "exact-topic")
+        ]
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert adapter.sent[0]["chat_id"] == "exact-chat"
+    assert adapter.sent[0]["metadata"] == {"thread_id": "exact-topic"}
     assert adapter.sent[0]["text"].startswith("⛔ BLOCKED")
 
 

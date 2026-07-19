@@ -115,6 +115,95 @@ def test_create_task_appears_on_board(client):
     assert "researcher" in data["assignees"]
 
 
+def test_board_and_drawer_expose_reviewer_continuation_ownership(client, monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "Verify artifact", "assignee": "reviewer"},
+    ).json()["task"]
+    conn = kb.connect()
+    try:
+        kb.block_task(
+            conn, task["id"], reason="review-required: verify existing output"
+        )
+        continuation_id = kb.terminal_control_tick(conn).remediations_created[0][1]
+    finally:
+        conn.close()
+
+    board = client.get("/api/plugins/kanban/board").json()
+    original = next(
+        item
+        for column in board["columns"]
+        for item in column["tasks"]
+        if item["id"] == task["id"]
+    )
+    detail = client.get(f"/api/plugins/kanban/tasks/{task['id']}").json()["task"]
+
+    assert original["reviewOwnership"] == detail["reviewOwnership"]
+    assert original["reviewOwnership"] == {
+        "effectiveState": "agent_review_queued",
+        "nextActionOwner": "agent",
+        "actionRequired": "None",
+        "safeReason": "Hermes owns the next action.",
+        "continuationTaskId": continuation_id,
+        "continuationStatus": "ready",
+        "maxNotificationStatus": "not_required",
+    }
+
+
+def test_board_and_drawer_project_every_review_ownership_state(client, monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+    conn = kb.connect()
+    expected = {}
+    try:
+        queued = kb.create_task(conn, title="queued review", assignee="reviewer")
+        kb.block_task(conn, queued, reason="review-required: verify")
+        queued_continuation = kb.create_task(conn, title="queued continuation", assignee="reviewer")
+        kb._append_event(
+            conn, queued, "remediation_created",
+            {"continuation_task_id": queued_continuation},
+        )
+        expected[queued] = "agent_review_queued"
+
+        running = kb.create_task(conn, title="running review", assignee="reviewer")
+        kb.block_task(conn, running, reason="review-required: verify")
+        running_continuation = kb.create_task(conn, title="running continuation", assignee="reviewer")
+        kb._append_event(
+            conn, running, "remediation_created",
+            {"continuation_task_id": running_continuation},
+        )
+        assert kb.claim_task(conn, running_continuation, claimer="reviewer:1")
+        expected[running] = "agent_review_in_progress"
+
+        for title, reason, kind, state in (
+            ("decision", "Choose whether to accept", "needs_input", "waiting_for_max_review"),
+            ("access", "Provide repository access credentials", "capability", "blocked_access_credentials"),
+            ("approval", "Approve protected production rollout", "needs_input", "blocked_protected_approval"),
+        ):
+            task_id = kb.create_task(conn, title=title, assignee="reviewer")
+            kb.block_task(conn, task_id, reason=reason, kind=kind)
+            kb._append_event(conn, task_id, "control_needs_max", {"reason": reason})
+            expected[task_id] = state
+
+        other = kb.create_task(conn, title="other blocker", assignee="reviewer")
+        kb.block_task(conn, other, reason="External dependency")
+        expected[other] = "blocked_other"
+    finally:
+        conn.close()
+
+    board = client.get("/api/plugins/kanban/board").json()
+    projected = {
+        item["id"]: item["reviewOwnership"]["effectiveState"]
+        for column in board["columns"]
+        for item in column["tasks"]
+        if item["id"] in expected
+    }
+    assert projected == expected
+    for task_id, state in expected.items():
+        detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()["task"]
+        assert detail["reviewOwnership"]["effectiveState"] == state
+
+
 def test_board_list_recommends_persistent_workspace_for_configured_workdir(
     client, tmp_path
 ):

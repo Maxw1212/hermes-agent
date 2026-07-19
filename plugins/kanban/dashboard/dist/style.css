@@ -175,6 +175,7 @@
 .hermes-kanban-dot-ready    { background: #d4b348; }  /* amber */
 .hermes-kanban-dot-running  { background: #3fb97d; }  /* green */
 .hermes-kanban-dot-blocked  { background: var(--color-destructive, #d14a4a); }
+.hermes-kanban-dot-review   { background: #8d6dd7; }  /* violet — review-owned */
 .hermes-kanban-dot-done     { background: #4a8cd1; }  /* blue */
 .hermes-kanban-dot-archived { background: var(--color-border); }
 
@@ -298,6 +299,69 @@
   background: color-mix(in srgb, var(--color-warning, #d4b348) 16%, transparent);
   border-color: color-mix(in srgb, var(--color-warning, #d4b348) 45%, var(--color-border));
   color: var(--color-foreground);
+}
+
+.hermes-kanban-review-chip {
+  font-size: 0.6rem !important;
+  padding: 0.05rem 0.3rem !important;
+  border-color: color-mix(in srgb, #8d6dd7 55%, var(--color-border));
+  background: color-mix(in srgb, #8d6dd7 15%, transparent);
+  color: var(--color-foreground);
+}
+.hermes-kanban-review-chip--waiting_for_max_review,
+.hermes-kanban-review-chip--blocked_access_credentials,
+.hermes-kanban-review-chip--blocked_protected_approval,
+.hermes-kanban-review-chip--blocked_other {
+  border-color: color-mix(in srgb, var(--color-destructive, #d14a4a) 55%, var(--color-border));
+  background: color-mix(in srgb, var(--color-destructive, #d14a4a) 15%, transparent);
+  font-weight: 650;
+}
+
+.hermes-kanban-card-review {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  padding: 0.35rem 0.45rem;
+  border-radius: var(--radius-sm, 0.25rem);
+  background: color-mix(in srgb, #8d6dd7 9%, transparent);
+  color: var(--color-muted-foreground);
+  font-size: 0.68rem;
+  line-height: 1.35;
+}
+
+.hermes-kanban-review-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.4rem 0 0.55rem;
+  border-top: 1px solid color-mix(in srgb, #8d6dd7 38%, var(--color-border));
+}
+.hermes-kanban-review-lane:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.hermes-kanban-review-lane-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.1rem 0.45rem;
+  align-items: center;
+  padding: 0 0.1rem;
+}
+.hermes-kanban-review-lane-name {
+  color: var(--color-foreground);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+}
+.hermes-kanban-review-lane-owner {
+  grid-column: 1 / -1;
+  color: var(--color-muted-foreground);
+  font-size: 0.64rem;
+}
+.hermes-kanban-review-lane-head .hermes-kanban-lane-count {
+  grid-column: 2;
+  grid-row: 1;
 }
 
 .hermes-kanban-assignee {
@@ -463,6 +527,50 @@
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem;
+}
+
+.hermes-kanban-review-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid color-mix(in srgb, #8d6dd7 55%, var(--color-border));
+  border-left-width: 4px;
+  border-radius: var(--radius-sm, 0.25rem);
+  background: color-mix(in srgb, #8d6dd7 10%, var(--color-card));
+}
+.hermes-kanban-review-panel--user {
+  border-color: color-mix(in srgb, var(--color-destructive, #d14a4a) 60%, var(--color-border));
+  background: color-mix(in srgb, var(--color-destructive, #d14a4a) 10%, var(--color-card));
+}
+.hermes-kanban-review-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+.hermes-kanban-review-panel-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.hermes-kanban-review-panel-owner {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.hermes-kanban-review-panel-reason {
+  color: var(--color-muted-foreground);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+.hermes-kanban-review-panel-action,
+.hermes-kanban-review-panel-notification {
+  font-size: 0.78rem;
+  font-weight: 600;
 }
 
 /* Specifier result banner — sits directly under the status action row. */

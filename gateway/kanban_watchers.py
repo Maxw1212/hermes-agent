@@ -185,8 +185,9 @@ class GatewayKanbanWatchersMixin:
         # task is genuinely done lets the cursor (advanced atomically by
         # claim_unseen_events_for_sub) handle dedup, and any retry-loop
         # event reaches the user.
-        # Failure counts are diagnostic only. Exact-origin subscriptions stay
-        # retryable until an adapter confirms delivery.
+        # Keep a process-local mirror for logging, while the durable event
+        # ledger enforces the retry ceiling across gateway restarts.
+        MAX_DELIVERY_ATTEMPTS = 3
         sub_fail_counts: dict[tuple, int] = getattr(
             self, "_kanban_sub_fail_counts", {}
         )
@@ -422,25 +423,36 @@ class GatewayKanbanWatchersMixin:
                             sub_fail_counts.pop(sub_key, None)
                             delivered_event_ids.append(ev.id)
                         except Exception as exc:
-                            await asyncio.to_thread(
+                            fails = await asyncio.to_thread(
                                 self._kanban_record_delivery,
                                 sub, [ev.id], False, str(exc), board_slug,
                             )
-                            fails = sub_fail_counts.get(sub_key, 0) + 1
                             sub_fail_counts[sub_key] = fails
-                            logger.warning(
-                                "kanban notifier: send failed for %s on %s "
-                                "(retryable attempt %d): %s",
-                                sub["task_id"], platform_str, fails, exc,
-                            )
-                            await asyncio.to_thread(
-                                self._kanban_rewind,
-                                sub,
-                                d["cursor"],
-                                d.get("old_cursor", 0),
-                                board_slug,
-                                d.get("claim_token"),
-                            )
+                            if fails < MAX_DELIVERY_ATTEMPTS:
+                                logger.warning(
+                                    "kanban notifier: send failed for %s on %s "
+                                    "(retryable attempt %d/%d): %s",
+                                    sub["task_id"], platform_str, fails,
+                                    MAX_DELIVERY_ATTEMPTS, exc,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_rewind,
+                                    sub,
+                                    d["cursor"],
+                                    d.get("old_cursor", 0),
+                                    board_slug,
+                                    d.get("claim_token"),
+                                )
+                            else:
+                                logger.error(
+                                    "kanban notifier: send failed for %s on %s "
+                                    "after %d attempts; automatic retries are exhausted: %s",
+                                    sub["task_id"], platform_str, fails, exc,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_advance, sub, d["cursor"], board_slug,
+                                    d.get("claim_token"),
+                                )
                             break
                     else:
                         # All events delivered; persist one acknowledgement per
@@ -558,7 +570,7 @@ class GatewayKanbanWatchersMixin:
         delivered: bool,
         error: Optional[str],
         board: Optional[str] = None,
-    ) -> None:
+    ) -> int:
         """Persist one acknowledgement row per attempted terminal event."""
         from hermes_cli import kanban_db as _kb
         conn = _kb.connect(board=board)
@@ -573,6 +585,16 @@ class GatewayKanbanWatchersMixin:
                 delivered=delivered,
                 error=error,
             )
+            if not delivered and event_ids:
+                return _kb.notify_delivery_failure_count(
+                    conn,
+                    task_id=sub["task_id"],
+                    event_id=event_ids[-1],
+                    platform=sub["platform"],
+                    chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "",
+                )
+            return 0
         finally:
             conn.close()
 

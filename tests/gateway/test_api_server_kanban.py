@@ -84,6 +84,15 @@ async def test_create_get_comment_and_bounded_log_contract(kanban_home):
             "board": "default",
             "completionContract": "review",
             "completionOutcome": None,
+            "reviewOwnership": {
+                "effectiveState": None,
+                "nextActionOwner": None,
+                "actionRequired": "",
+                "safeReason": "",
+                "continuationTaskId": None,
+                "continuationStatus": None,
+                "maxNotificationStatus": "not_required",
+            },
         }
         assert "workspace_path" not in payload["task"]
         assert "body" not in payload["task"]
@@ -150,6 +159,46 @@ async def test_board_and_runs_are_bounded(kanban_home):
         )
         assert runs.status == 200
         assert (await runs.json())["runs"] == []
+
+
+@pytest.mark.asyncio
+async def test_board_and_detail_expose_bounded_user_review_ownership(kanban_home):
+    conn = kanban_db.connect(board="default")
+    try:
+        task_id = kanban_db.create_task(
+            conn, title="Approve release", assignee="worker", board="default"
+        )
+        kanban_db.block_task(
+            conn,
+            task_id,
+            reason=(
+                "Need production approval; token=" + "sk-" + "example-secret at "
+                "/root/private/release.log"
+            ),
+            kind="needs_input",
+        )
+        kanban_db.terminal_control_tick(conn)
+    finally:
+        conn.close()
+
+    adapter = _adapter()
+    async with TestClient(TestServer(_app(adapter))) as client:
+        board = await client.get(
+            "/api/kanban/board?board=default", headers=_headers()
+        )
+        detail = await client.get(
+            f"/api/kanban/tasks/{task_id}?board=default", headers=_headers()
+        )
+        board_review = (await board.json())["tasks"][0]["reviewOwnership"]
+        detail_review = (await detail.json())["task"]["reviewOwnership"]
+
+    assert board_review == detail_review
+    assert board_review["effectiveState"] == "blocked_protected_approval"
+    assert board_review["nextActionOwner"] == "max"
+    assert board_review["maxNotificationStatus"] == "pending"
+    assert "example-secret" not in board_review["safeReason"]
+    assert "/root/private" not in board_review["safeReason"]
+    assert "[internal path]" in board_review["safeReason"]
 
 
 @pytest.mark.asyncio

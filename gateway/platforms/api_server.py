@@ -4067,7 +4067,18 @@ class APIServerAdapter(BasePlatformAdapter):
         return kanban_db.connect(board=board)
 
     @staticmethod
-    def _kanban_task_projection(task: Any, board: str) -> dict[str, Any]:
+    def _kanban_task_projection(
+        task: Any, board: str, conn: Any = None,
+    ) -> dict[str, Any]:
+        from hermes_cli.kanban_review import review_ownership
+
+        owns_conn = conn is None
+        review_conn = conn or APIServerAdapter._kanban_open(board)
+        try:
+            review = review_ownership(review_conn, task)
+        finally:
+            if owns_conn:
+                review_conn.close()
         return {
             "id": task.id,
             "title": task.title,
@@ -4082,6 +4093,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "completionContract": task.completion_contract,
             "completionOutcome": task.completion_outcome,
             "board": board,
+            "reviewOwnership": review,
         }
 
     @staticmethod
@@ -4112,7 +4124,9 @@ class APIServerAdapter(BasePlatformAdapter):
             ).fetchall()
             has_more = len(rows) > limit
             tasks = [
-                self._kanban_task_projection(kanban_db.Task.from_row(row), board)
+                self._kanban_task_projection(
+                    kanban_db.Task.from_row(row), board, conn=conn
+                )
                 for row in rows[:limit]
             ]
         finally:
@@ -4191,12 +4205,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 board=board,
             )
             task = kanban_db.get_task(conn, task_id)
+            projected_task = self._kanban_task_projection(task, board, conn=conn)
         except (TypeError, ValueError) as exc:
             return self._kanban_error(str(exc))
         finally:
             conn.close()
         return web.json_response(
-            {"ok": True, "task": self._kanban_task_projection(task, board)}, status=201
+            {"ok": True, "task": projected_task}, status=201
         )
 
     async def _handle_kanban_get_task(self, request: "web.Request") -> "web.Response":
@@ -4228,6 +4243,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "SELECT * FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
                 (task_id, self._KANBAN_RUN_LIMIT),
             ).fetchall()
+            projected_task = self._kanban_task_projection(task, board, conn=conn)
         finally:
             conn.close()
         events = []
@@ -4249,7 +4265,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response(
             {
                 "ok": True,
-                "task": self._kanban_task_projection(task, board),
+                "task": projected_task,
                 "comments": [dict(row) for row in reversed(comment_rows)],
                 "events": events,
                 "runs": runs,

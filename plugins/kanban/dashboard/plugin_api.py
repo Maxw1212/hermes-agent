@@ -50,6 +50,7 @@ from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli.kanban_review import review_ownership
 
 log = logging.getLogger(__name__)
 
@@ -158,6 +159,7 @@ _CARD_SUMMARY_PREVIEW_CHARS = 200
 def _task_dict(
     task: kanban_db.Task,
     *,
+    conn: Optional[sqlite3.Connection] = None,
     latest_summary: Optional[str] = None,
 ) -> dict[str, Any]:
     d = asdict(task)
@@ -172,6 +174,13 @@ def _task_dict(
     # ``task_runs.summary`` (the kanban-worker pattern) instead of
     # ``tasks.result``. ``None`` when no run has produced a summary yet.
     d["latest_summary"] = latest_summary
+    owns_conn = conn is None
+    review_conn = conn or kanban_db.connect()
+    try:
+        d["reviewOwnership"] = review_ownership(review_conn, task)
+    finally:
+        if owns_conn:
+            review_conn.close()
     # Keep body short on list endpoints; full body comes from /tasks/:id.
     return d
 
@@ -493,7 +502,7 @@ def get_board(
             preview = (
                 full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None
             )
-            d = _task_dict(t, latest_summary=preview)
+            d = _task_dict(t, conn=conn, latest_summary=preview)
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -574,7 +583,7 @@ def get_task(
         # operators can read the complete worker handoff without making
         # a second round-trip. Cards on /board carry a 200-char preview.
         full_summary = kanban_db.latest_summary(conn, task_id)
-        task_d = _task_dict(task, latest_summary=full_summary)
+        task_d = _task_dict(task, conn=conn, latest_summary=full_summary)
         links = _links_for(conn, task_id)
         child_ids = links["children"]
         child_summaries = kanban_db.latest_summaries(conn, child_ids)
@@ -665,7 +674,9 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
             completion_contract=payload.completion_contract,
         )
         task = kanban_db.get_task(conn, task_id)
-        body: dict[str, Any] = {"task": _task_dict(task) if task else None}
+        body: dict[str, Any] = {
+            "task": _task_dict(task, conn=conn) if task else None
+        }
         # Surface a dispatcher-presence warning so the UI can show a
         # banner when a `ready` task would otherwise sit idle because no
         # gateway is running (or dispatch_in_gateway=false). Only emit
@@ -962,7 +973,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                 )
 
         updated = kanban_db.get_task(conn, task_id)
-        return {"task": _task_dict(updated) if updated else None}
+        return {"task": _task_dict(updated, conn=conn) if updated else None}
     finally:
         conn.close()
 

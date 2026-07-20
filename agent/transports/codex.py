@@ -164,7 +164,8 @@ class ResponsesApiTransport(ProviderTransport):
                 reasoning_effort = reasoning_config["effort"]
 
         _effort_clamp = {"minimal": "low"}
-        if "gpt-5.6" in (model or "").lower():
+        model_lower = (model or "").lower()
+        if "gpt-5.6" in model_lower and "gpt-5.6-sol" not in model_lower:
             # Ultra is the Codex product tier; the Responses API wire value is max.
             _effort_clamp["ultra"] = "max"
         if params.get("is_xai_responses", False):

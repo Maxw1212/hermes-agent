@@ -71,6 +71,14 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertIn("goal", props)
         self.assertIn("tasks", props)
         self.assertIn("context", props)
+        effort_levels = [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
+        ]
+        self.assertEqual(props["reasoning_effort"]["enum"], effort_levels)
+        self.assertEqual(
+            props["tasks"]["items"]["properties"]["reasoning_effort"]["enum"],
+            effort_levels,
+        )
         # toolsets is intentionally NOT exposed to the model — subagents always
         # inherit the parent's toolsets. Letting the model name toolsets was a
         # capability-selection surface the model should not control.
@@ -2267,6 +2275,115 @@ class TestDelegationReasoningEffort(unittest.TestCase):
 
     @patch("tools.delegate_tool._load_config")
     @patch("run_agent.AIAgent")
+    def test_per_call_override_beats_delegation_config(self, MockAgent, mock_cfg):
+        mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "low"}
+        MockAgent.return_value = MagicMock()
+        parent = _make_mock_parent()
+        parent.reasoning_config = {"enabled": True, "effort": "medium"}
+
+        _build_child_agent(
+            task_index=0, goal="test", context=None, toolsets=None,
+            model=None, max_iterations=50, parent_agent=parent,
+            task_count=1, reasoning_effort="ultra",
+        )
+
+        self.assertEqual(
+            MockAgent.call_args.kwargs["reasoning_config"],
+            {"enabled": True, "effort": "ultra"},
+        )
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("run_agent.AIAgent")
+    def test_all_accepted_per_call_efforts_reach_child_config(self, MockAgent, mock_cfg):
+        mock_cfg.return_value = {"max_iterations": 50}
+        MockAgent.return_value = MagicMock()
+        parent = _make_mock_parent()
+        parent.reasoning_config = {"enabled": True, "effort": "medium"}
+        efforts = [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
+        ]
+
+        for effort in efforts:
+            with self.subTest(effort=effort):
+                MockAgent.reset_mock()
+                _build_child_agent(
+                    task_index=0, goal="test", context=None, toolsets=None,
+                    model=None, max_iterations=50, parent_agent=parent,
+                    task_count=1, reasoning_effort=effort,
+                )
+                expected = (
+                    {"enabled": False}
+                    if effort == "none"
+                    else {"enabled": True, "effort": effort}
+                )
+                self.assertEqual(
+                    MockAgent.call_args.kwargs["reasoning_config"], expected
+                )
+
+    @patch("tools.delegate_tool._run_single_child")
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_single_top_level_effort_reaches_child(self, mock_build, mock_run):
+        mock_build.return_value = MagicMock()
+        mock_run.return_value = {
+            "task_index": 0, "status": "completed", "summary": "done",
+            "api_calls": 1, "duration_seconds": 0.1,
+        }
+
+        result = json.loads(delegate_task(
+            goal="single", reasoning_effort="max", parent_agent=_make_mock_parent()
+        ))
+
+        self.assertNotIn("error", result)
+        self.assertEqual(mock_build.call_args.kwargs["reasoning_effort"], "max")
+
+    @patch("tools.delegate_tool._run_single_child")
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_batch_per_task_effort_beats_top_level_and_can_mix(
+        self, mock_build, mock_run
+    ):
+        mock_build.side_effect = [MagicMock(), MagicMock(), MagicMock()]
+        mock_run.return_value = {
+            "task_index": 0, "status": "completed", "summary": "done",
+            "api_calls": 1, "duration_seconds": 0.1,
+        }
+        result = json.loads(delegate_task(
+            tasks=[
+                {"goal": "first", "reasoning_effort": "low"},
+                {"goal": "second", "reasoning_effort": "max"},
+                {"goal": "third"},
+            ],
+            reasoning_effort="ultra",
+            parent_agent=_make_mock_parent(),
+        ))
+
+        self.assertNotIn("error", result)
+        self.assertEqual(
+            [call.kwargs["reasoning_effort"] for call in mock_build.call_args_list],
+            ["low", "max", "ultra"],
+        )
+
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_invalid_top_level_effort_fails_before_child_build(self, mock_build):
+        result = json.loads(delegate_task(
+            goal="test", reasoning_effort="turbo", parent_agent=_make_mock_parent()
+        ))
+        self.assertIn("Unsupported top-level delegate_task reasoning_effort", result["error"])
+        mock_build.assert_not_called()
+
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_invalid_per_task_effort_fails_before_any_child_build(self, mock_build):
+        result = json.loads(delegate_task(
+            tasks=[
+                {"goal": "valid", "reasoning_effort": "high"},
+                {"goal": "invalid", "reasoning_effort": "turbo"},
+            ],
+            parent_agent=_make_mock_parent(),
+        ))
+        self.assertIn("Unsupported task 1 reasoning_effort", result["error"])
+        mock_build.assert_not_called()
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("run_agent.AIAgent")
     def test_invalid_reasoning_effort_falls_back_to_parent(self, MockAgent, mock_cfg):
         """Invalid delegation.reasoning_effort falls back to parent's config."""
         mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "banana"}
@@ -2323,6 +2440,25 @@ class TestDispatchDelegateTask(unittest.TestCase):
         self.assertEqual(captured["goal"], "test")
         self.assertNotIn("acp_command", captured["tasks"][0])
         self.assertNotIn("acp_args", captured["tasks"][0])
+
+    def test_top_level_reasoning_effort_forwarded(self):
+        import run_agent
+
+        captured = {}
+
+        def fake_delegate_task(**kwargs):
+            captured.update(kwargs)
+            return "{}"
+
+        parent = _make_mock_parent(depth=0)
+        with patch("tools.delegate_tool.delegate_task", fake_delegate_task):
+            run_agent.AIAgent._dispatch_delegate_task(
+                parent,
+                {"goal": "test", "reasoning_effort": "max"},
+            )
+
+        self.assertEqual(captured["reasoning_effort"], "max")
+
 
 class TestDelegateEventEnum(unittest.TestCase):
     """Tests for DelegateEvent enum and back-compat aliases."""

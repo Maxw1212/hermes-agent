@@ -60,7 +60,7 @@ These two tools live in the `browser` toolset but only register when a Chrome De
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `delegate_task` | Spawn one or more subagents to work on tasks in isolated contexts. Each subagent gets its own conversation, terminal session, and toolset. Only the final summary is returned -- intermediate tool results never enter your context window. TWO… | — |
+| `delegate_task` | Spawn isolated child agents for single or parallel tasks, with optional top-level or per-task `reasoning_effort` (`none` through `ultra`). Per-task effort overrides the top-level value, then config and inherited defaults. | — |
 
 ## `feishu_doc` toolset
 

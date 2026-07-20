@@ -75,15 +75,24 @@ class TestCodexBuildKwargs:
         )
         assert kw.get("reasoning", {}).get("effort") == "high"
 
-    @pytest.mark.parametrize("effort, wire_effort", [("max", "max"), ("ultra", "max")])
-    def test_extended_reasoning_efforts_use_api_wire_value(self, transport, effort, wire_effort):
+    @pytest.mark.parametrize("effort", ["max", "ultra"])
+    def test_gpt56_sol_forwards_extended_reasoning_efforts_unchanged(self, transport, effort):
         kw = transport.build_kwargs(
             model="gpt-5.6-sol",
             messages=[{"role": "user", "content": "Hi"}],
             tools=[],
             reasoning_config={"enabled": True, "effort": effort},
         )
-        assert kw.get("reasoning", {}).get("effort") == wire_effort
+        assert kw.get("reasoning", {}).get("effort") == effort
+
+    def test_generic_gpt56_keeps_existing_ultra_wire_mapping(self, transport):
+        kw = transport.build_kwargs(
+            model="gpt-5.6",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[],
+            reasoning_config={"enabled": True, "effort": "ultra"},
+        )
+        assert kw.get("reasoning", {}).get("effort") == "max"
 
     def test_reasoning_disabled(self, transport):
         messages = [{"role": "user", "content": "Hi"}]

@@ -157,6 +157,29 @@ delegation:
 
 If omitted, subagents use the same model as the parent.
 
+## Per-subagent Reasoning Effort
+
+Set a reasoning effort for one child, a whole batch, or individual children in
+the same batch:
+
+```python
+delegate_task(
+    tasks=[
+        {"goal": "Quick inventory", "reasoning_effort": "low"},
+        {"goal": "Deep architecture review", "reasoning_effort": "ultra"},
+        {"goal": "Use the batch default"},
+    ],
+    reasoning_effort="high",
+)
+```
+
+Allowed values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+and `ultra`. Precedence is per-task value, top-level `delegate_task` value,
+`delegation.reasoning_effort` in `config.yaml`, then the parent's existing or
+provider-default behavior. Invalid tool-call values return an error before any
+child starts. This control does not change model inheritance, provider routing,
+or fallback behavior.
+
 ## Toolset Selection Tips
 
 The `toolsets` parameter controls what tools the subagent has access to. Choose based on the task:

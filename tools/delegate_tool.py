@@ -116,6 +116,16 @@ def _get_subagent_approval_callback():
 # — the model has no toolsets argument. Subagents inherit the parent's toolsets.
 
 _DEFAULT_MAX_CONCURRENT_CHILDREN = 3
+_DELEGATE_REASONING_EFFORTS = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
 # One-shot guard: the high-concurrency cost advisory is emitted at most once
 # per process. _get_max_concurrent_children() runs on every get_definitions()
 # schema rebuild (via _build_top_level_description / _build_tasks_param_description),
@@ -349,6 +359,24 @@ def _normalize_role(r: Optional[str]) -> str:
         return r_norm
     logger.warning("Unknown delegate_task role=%r, coercing to 'leaf'", r)
     return "leaf"
+
+
+def _normalize_delegate_reasoning_effort(value: Any, source: str) -> str:
+    """Validate and normalize a model-facing per-child reasoning override."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Unsupported {source} reasoning_effort {value!r}. Expected one of: "
+            + ", ".join(_DELEGATE_REASONING_EFFORTS)
+            + "."
+        )
+    normalized = value.strip().lower()
+    if normalized not in _DELEGATE_REASONING_EFFORTS:
+        raise ValueError(
+            f"Unsupported {source} reasoning_effort {value!r}. Expected one of: "
+            + ", ".join(_DELEGATE_REASONING_EFFORTS)
+            + "."
+        )
+    return normalized
 
 
 def _get_max_concurrent_children() -> int:
@@ -1064,6 +1092,9 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Model-facing per-child override. None means consult delegation config,
+    # then inherit the parent's existing/default behavior.
+    reasoning_effort: Optional[str] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -1251,25 +1282,31 @@ def _build_child_agent(
         effective_provider = "copilot-acp"
         effective_api_mode = "chat_completions"
 
-    # Resolve reasoning config: delegation override > parent inherit
+    # Resolve reasoning config: per-call override > delegation config > parent.
     parent_reasoning = getattr(parent_agent, "reasoning_config", None)
     child_reasoning = parent_reasoning
     try:
-        # Keep the raw value — ``str(x or "")`` would coerce a YAML boolean
-        # False (``reasoning_effort: false``) to "" and inherit the parent
-        # instead of disabling thinking for children.
-        delegation_effort = delegation_cfg.get("reasoning_effort")
-        if delegation_effort or delegation_effort is False:
-            from hermes_constants import parse_reasoning_effort
+        from hermes_constants import parse_reasoning_effort
 
-            parsed = parse_reasoning_effort(delegation_effort)
-            if parsed is not None:
-                child_reasoning = parsed
-            else:
-                logger.warning(
-                    "Unknown delegation.reasoning_effort '%s', inheriting parent level",
-                    delegation_effort,
-                )
+        if reasoning_effort is not None:
+            normalized_effort = _normalize_delegate_reasoning_effort(
+                reasoning_effort, "delegate_task"
+            )
+            child_reasoning = parse_reasoning_effort(normalized_effort)
+        else:
+            # Keep the raw config value — ``str(x or "")`` would coerce a YAML
+            # boolean False to "" and inherit the parent instead of disabling
+            # thinking for children.
+            delegation_effort = delegation_cfg.get("reasoning_effort")
+            if delegation_effort or delegation_effort is False:
+                parsed = parse_reasoning_effort(delegation_effort)
+                if parsed is not None:
+                    child_reasoning = parsed
+                else:
+                    logger.warning(
+                        "Unknown delegation.reasoning_effort '%s', inheriting parent level",
+                        delegation_effort,
+                    )
     except Exception as exc:
         logger.debug("Could not load delegation reasoning_effort: %s", exc)
 
@@ -2384,6 +2421,7 @@ def delegate_task(
     tasks: Optional[List[Dict[str, Any]]] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     background: Optional[bool] = None,
     parent_agent=None,
 ) -> str:
@@ -2391,8 +2429,8 @@ def delegate_task(
     Spawn one or more child agents to handle delegated tasks.
 
     Supports two modes:
-      - Single: provide goal (+ optional context, toolsets, role)
-      - Batch:  provide tasks array [{goal, context, toolsets, role}, ...]
+      - Single: provide goal (+ optional context, role, reasoning_effort)
+      - Batch:  provide tasks array [{goal, context, role, reasoning_effort}, ...]
 
     The 'role' parameter controls whether a child can further delegate:
     'leaf' (default) cannot; 'orchestrator' retains the delegation
@@ -2415,6 +2453,16 @@ def delegate_task(
 
     # Normalise the top-level role once; per-task overrides re-normalise.
     top_role = _normalize_role(role)
+    try:
+        top_reasoning_effort = (
+            _normalize_delegate_reasoning_effort(
+                reasoning_effort, "top-level delegate_task"
+            )
+            if reasoning_effort is not None
+            else None
+        )
+    except ValueError as exc:
+        return tool_error(str(exc))
 
     # Background (async) delegation now applies to BOTH single tasks and
     # batches. A batch simply becomes N independent async dispatches: each
@@ -2483,7 +2531,7 @@ def delegate_task(
                 f"delegate_task calls, or increase "
                 f"delegation.max_concurrent_children in config.yaml."
             )
-        task_list = tasks
+        task_list = [dict(task) if isinstance(task, dict) else task for task in tasks]
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [{"goal": goal, "context": context, "role": top_role}]
     else:
@@ -2500,6 +2548,13 @@ def delegate_task(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+        if "reasoning_effort" in task:
+            try:
+                task["reasoning_effort"] = _normalize_delegate_reasoning_effort(
+                    task["reasoning_effort"], f"task {i}"
+                )
+            except ValueError as exc:
+                return tool_error(str(exc))
 
     overall_start = time.monotonic()
     results = []
@@ -2544,6 +2599,7 @@ def delegate_task(
                 override_acp_command=creds.get("command"),
                 override_acp_args=creds.get("args"),
                 role=effective_role,
+                reasoning_effort=t.get("reasoning_effort", top_reasoning_effort),
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
@@ -3276,6 +3332,11 @@ def _build_top_level_description() -> str:
         f"2. Batch (parallel): provide 'tasks' array with up to {max_children} "
         f"items concurrently for this user (configured via "
         f"delegation.max_concurrent_children in config.yaml). {nesting_clause}\n\n"
+        "REASONING EFFORT: set top-level reasoning_effort for every child, or "
+        "set tasks[].reasoning_effort for a batch child. Per-task values win "
+        "over the top-level value, then delegation.reasoning_effort config, "
+        "then inherited/default behavior. Allowed values: none, minimal, low, "
+        "medium, high, xhigh, max, ultra.\n\n"
         "BOTH MODES RUN IN THE BACKGROUND. delegate_task returns immediately — "
         "you and the user keep working, and each subagent's full result "
         "re-enters the conversation as its own new message when it finishes. A "
@@ -3448,6 +3509,14 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": list(_DELEGATE_REASONING_EFFORTS),
+                            "description": (
+                                "Per-task reasoning effort. Overrides the top-level "
+                                "reasoning_effort for this child."
+                            ),
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -3460,6 +3529,15 @@ DELEGATE_TASK_SCHEMA = {
                 "type": "string",
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
+            },
+            "reasoning_effort": {
+                "type": "string",
+                "enum": list(_DELEGATE_REASONING_EFFORTS),
+                "description": (
+                    "Reasoning effort for the child or all batch children unless "
+                    "overridden per task. Precedence: per-task value, this value, "
+                    "delegation.reasoning_effort config, inherited/default behavior."
+                ),
             },
             "background": {
                 "type": "boolean",
@@ -3531,6 +3609,7 @@ registry.register(
         tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
+        reasoning_effort=args.get("reasoning_effort"),
         background=_model_background_value(args, kw.get("parent_agent")),
         parent_agent=kw.get("parent_agent"),
     ),

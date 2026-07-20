@@ -115,6 +115,53 @@ def test_create_task_appears_on_board(client):
     assert "researcher" in data["assignees"]
 
 
+def test_task_reasoning_effort_create_edit_list_and_validation(client):
+    created = client.post(
+        "/api/plugins/kanban/tasks",
+        json={
+            "title": "Deep reasoning task",
+            "assignee": "researcher",
+            "reasoning_effort": "ultra",
+        },
+    )
+    assert created.status_code == 200, created.text
+    task = created.json()["task"]
+    assert task["reasoning_effort"] == "ultra"
+    assert task["reasoning_source"] == "task"
+
+    edited = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}",
+        json={"reasoning_effort": "max"},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["task"]["reasoning_effort"] == "max"
+
+    board = client.get("/api/plugins/kanban/board").json()
+    listed = next(
+        item
+        for column in board["columns"]
+        for item in column["tasks"]
+        if item["id"] == task["id"]
+    )
+    assert listed["reasoning_effort"] == "max"
+    assert listed["reasoning_source"] == "task"
+
+    invalid = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}",
+        json={"reasoning_effort": "extreme"},
+    )
+    assert invalid.status_code == 400
+
+    inherited = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}",
+        json={"reasoning_effort": "inherit"},
+    )
+    assert inherited.status_code == 200, inherited.text
+    inherited_task = inherited.json()["task"]
+    assert inherited_task["reasoning_effort"] is None
+    assert inherited_task["reasoning_source"] == "profile/default"
+
+
 def test_board_and_drawer_expose_reviewer_continuation_ownership(client, monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
     task = client.post(

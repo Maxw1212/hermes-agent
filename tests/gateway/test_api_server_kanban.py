@@ -84,6 +84,8 @@ async def test_create_get_comment_and_bounded_log_contract(kanban_home):
             "board": "default",
             "completionContract": "review",
             "completionOutcome": None,
+            "reasoningEffort": None,
+            "reasoningSource": "profile/default",
             "reviewOwnership": {
                 "effectiveState": None,
                 "nextActionOwner": None,
@@ -131,6 +133,56 @@ async def test_create_get_comment_and_bounded_log_contract(kanban_home):
             "size_bytes": 10,
             "truncated": True,
         }
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_api_create_edit_list_and_validation(kanban_home):
+    adapter = _adapter()
+    async with TestClient(TestServer(_app(adapter))) as client:
+        created = await client.post(
+            "/api/kanban/tasks",
+            headers=_headers(),
+            json={
+                "title": "Deep review",
+                "assignee": "default",
+                "board": "default",
+                "reasoningEffort": "ultra",
+            },
+        )
+        assert created.status == 201
+        task = (await created.json())["task"]
+        assert task["reasoningEffort"] == "ultra"
+        assert task["reasoningSource"] == "task"
+
+        edited = await client.patch(
+            f"/api/kanban/tasks/{task['id']}",
+            headers=_headers(),
+            json={"board": "default", "reasoningEffort": "max"},
+        )
+        assert edited.status == 200
+        assert (await edited.json())["task"]["reasoningEffort"] == "max"
+
+        board = await client.get("/api/kanban/board?board=default", headers=_headers())
+        assert board.status == 200
+        listed = (await board.json())["tasks"][0]
+        assert listed["reasoningEffort"] == "max"
+
+        cleared = await client.patch(
+            f"/api/kanban/tasks/{task['id']}",
+            headers=_headers(),
+            json={"board": "default", "reasoningEffort": "inherit"},
+        )
+        assert cleared.status == 200
+        cleared_task = (await cleared.json())["task"]
+        assert cleared_task["reasoningEffort"] is None
+        assert cleared_task["reasoningSource"] == "profile/default"
+
+        invalid = await client.patch(
+            f"/api/kanban/tasks/{task['id']}",
+            headers=_headers(),
+            json={"board": "default", "reasoningEffort": "extreme"},
+        )
+        assert invalid.status == 400
 
 
 @pytest.mark.asyncio

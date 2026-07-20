@@ -3899,8 +3899,17 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         # Reasoning config (OpenRouter reasoning effort level)
         # Per-model override > global reasoning_effort — resolved through the
         # shared chokepoint in hermes_constants (Closes #21256).
-        from hermes_constants import resolve_reasoning_config
+        from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
         self.reasoning_config = resolve_reasoning_config(CLI_CONFIG, self.model)
+        _kanban_reasoning = os.environ.get("HERMES_KANBAN_REASONING_EFFORT")
+        if _kanban_reasoning is not None:
+            _parsed_kanban_reasoning = parse_reasoning_effort(_kanban_reasoning)
+            if _parsed_kanban_reasoning is None:
+                raise ValueError(
+                    "invalid HERMES_KANBAN_REASONING_EFFORT from dispatcher: "
+                    f"{_kanban_reasoning!r}"
+                )
+            self.reasoning_config = _parsed_kanban_reasoning
         self.service_tier = _parse_service_tier_config(
             CLI_CONFIG["agent"].get("service_tier", "")
         )

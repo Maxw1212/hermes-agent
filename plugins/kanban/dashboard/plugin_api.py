@@ -196,6 +196,7 @@ def _task_dict(
         if owns_conn:
             review_conn.close()
     d["control_state"] = control_state
+    d["reasoning_source"] = "task" if task.reasoning_effort else "profile/default"
     # Keep body short on list endpoints; full body comes from /tasks/:id.
     return d
 
@@ -859,6 +860,7 @@ class CreateTaskBody(BaseModel):
     idempotency_key: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     skills: Optional[list[str]] = None
+    reasoning_effort: Optional[str] = None
     goal_mode: bool = False
     goal_max_turns: Optional[int] = None
     completion_contract: Optional[str] = None
@@ -884,6 +886,7 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
             idempotency_key=payload.idempotency_key,
             max_runtime_seconds=payload.max_runtime_seconds,
             skills=payload.skills,
+            reasoning_effort=payload.reasoning_effort,
             goal_mode=payload.goal_mode,
             goal_max_turns=payload.goal_max_turns,
             completion_contract=payload.completion_contract,
@@ -1056,7 +1059,7 @@ def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
 
 
 # ---------------------------------------------------------------------------
-# PATCH /tasks/:id  (status / assignee / priority / title / body)
+# PATCH /tasks/:id  (status / assignee / priority / title / body / reasoning)
 # ---------------------------------------------------------------------------
 
 class UpdateTaskBody(BaseModel):
@@ -1067,6 +1070,7 @@ class UpdateTaskBody(BaseModel):
     body: Optional[str] = None
     result: Optional[str] = None
     block_reason: Optional[str] = None
+    reasoning_effort: Optional[str] = None
     # Structured handoff fields — forwarded to complete_task when status
     # transitions to 'done'. Dashboard parity with ``hermes kanban
     # complete --summary ... --metadata ...``.
@@ -1082,6 +1086,23 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         task = kanban_db.get_task(conn, task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+
+        # --- per-task reasoning -------------------------------------------
+        if payload.reasoning_effort is not None:
+            requested_reasoning = (
+                None if payload.reasoning_effort == "inherit" else payload.reasoning_effort
+            )
+            try:
+                updated_reasoning = kanban_db.update_task_reasoning_effort(
+                    conn, task_id, requested_reasoning
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if not updated_reasoning:
+                raise HTTPException(
+                    status_code=409,
+                    detail="reasoning effort is immutable after dispatch",
+                )
 
         # --- assignee ----------------------------------------------------
         if payload.assignee is not None:

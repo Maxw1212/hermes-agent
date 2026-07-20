@@ -139,9 +139,32 @@ VALID_TERMINAL_OUTCOMES = {"PASS", "REVISE", "BLOCKED", "FAILED"}
 # not dispatcher spawn/crash/timeout failures.
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
+VALID_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+)
 KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
 _IS_WINDOWS = sys.platform == "win32"
 KANBAN_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
+
+
+def normalize_reasoning_effort(value: Optional[str]) -> Optional[str]:
+    """Return a validated task reasoning override, or ``None`` to inherit."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            "reasoning_effort must be one of "
+            f"{sorted(VALID_REASONING_EFFORTS)} (or omit it to inherit)"
+        )
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in VALID_REASONING_EFFORTS:
+        raise ValueError(
+            "reasoning_effort must be one of "
+            f"{sorted(VALID_REASONING_EFFORTS)} (or omit it to inherit)"
+        )
+    return normalized
 
 
 def _fire_kanban_lifecycle_hook(event: str, task_id: str, **fields: Any) -> None:
@@ -902,6 +925,7 @@ class Task:
     # the defaults; empty list = explicitly no extra skills.
     skills: Optional[list] = None
     model_override: Optional[str] = None
+    reasoning_effort: Optional[str] = None
     # Per-task override for the consecutive-failure circuit breaker.
     # The value is the failure count at which the breaker trips — e.g.
     # ``max_retries=1`` blocks on the first failure (zero retries),
@@ -1016,6 +1040,11 @@ class Task:
             ),
             skills=skills_value,
             model_override=row["model_override"] if "model_override" in keys and row["model_override"] else None,
+            reasoning_effort=(
+                row["reasoning_effort"]
+                if "reasoning_effort" in keys and row["reasoning_effort"]
+                else None
+            ),
             max_retries=(
                 row["max_retries"] if "max_retries" in keys else None
             ),
@@ -1230,6 +1259,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- to the worker, overriding the profile's default model. NULL = use
     -- the profile default.
     model_override       TEXT,
+    -- Per-task reasoning override. NULL truthfully means inherit the
+    -- assignee profile/model defaults; migration never invents a level.
+    reasoning_effort     TEXT CHECK(reasoning_effort IS NULL OR reasoning_effort IN
+        ('none','minimal','low','medium','high','xhigh','max','ultra')),
     -- Per-task override for the consecutive-failure circuit breaker.
     -- The value is the failure count at which the breaker trips — e.g.
     -- ``max_retries=1`` blocks on the first failure. NULL (the common
@@ -2099,6 +2132,15 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     if "model_override" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN model_override TEXT")
+
+    if "reasoning_effort" not in cols:
+        # Existing tasks already inherited profile/model defaults. Preserve
+        # that behavior with NULL rather than backfilling a guessed level.
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN reasoning_effort TEXT "
+            "CHECK(reasoning_effort IS NULL OR reasoning_effort IN "
+            "('none','minimal','low','medium','high','xhigh','max','ultra'))"
+        )
 
     if "goal_mode" not in cols:
         # Ralph-style goal loop toggle for the dispatched worker. 0 (the
@@ -3086,6 +3128,7 @@ def create_task(
     idempotency_key: Optional[str] = None,
     max_runtime_seconds: Optional[int] = None,
     skills: Optional[Iterable[str]] = None,
+    reasoning_effort: Optional[str] = None,
     max_retries: Optional[int] = None,
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
@@ -3128,6 +3171,7 @@ def create_task(
     translation skill regardless of the profile's default config).
     """
     assignee = _canonical_assignee(assignee)
+    reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -3484,12 +3528,12 @@ def create_task(
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns,
+                        skills, reasoning_effort, max_retries, goal_mode, goal_max_turns,
                         completion_contract, session_id,
                         delivery_required, delivery_platform, delivery_chat_id,
                         delivery_thread_id, delivery_user_id, delivery_profile,
                         closure_root_id, closure_owner
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3508,6 +3552,7 @@ def create_task(
                         idempotency_key,
                         int(max_runtime_seconds) if max_runtime_seconds is not None else None,
                         json.dumps(skills_list) if skills_list is not None else None,
+                        reasoning_effort,
                         int(max_retries) if max_retries is not None else None,
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
@@ -3562,6 +3607,7 @@ def create_task(
                         "tenant": tenant,
                         "branch_name": candidate_branch_name,
                         "skills": list(skills_list) if skills_list else None,
+                        "reasoning_effort": reasoning_effort,
                         "goal_mode": bool(goal_mode) or None,
                         "completion_contract": completion_contract,
                         "resources": [
@@ -6114,6 +6160,40 @@ def _maybe_emit_scratch_tip(
         pass
     finally:
         _mark_scratch_tip_shown()
+
+
+def update_task_reasoning_effort(
+    conn: sqlite3.Connection,
+    task_id: str,
+    reasoning_effort: Optional[str],
+) -> bool:
+    """Set/clear a queued task's reasoning override.
+
+    Running and terminal cards are immutable here: changing their effective
+    model configuration after claim would make the durable row disagree with
+    the process that actually ran.
+    """
+    normalized = normalize_reasoning_effort(reasoning_effort)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, reasoning_effort FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if row is None or row["status"] in {"running", "done", "archived"}:
+            return False
+        conn.execute(
+            "UPDATE tasks SET reasoning_effort=? WHERE id=?",
+            (normalized, task_id),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "reasoning_effort_updated",
+            {
+                "reasoning_effort": normalized,
+                "source": "task" if normalized else "profile/default",
+            },
+        )
+    return True
 
 
 def edit_completed_task_result(
@@ -11596,6 +11676,14 @@ def _default_spawn(
                 cmd.extend(["--skills", sk])
     if task.model_override:
         cmd.extend(["-m", task.model_override])
+    # Never leak the dispatcher's own task-scoped override into a child whose
+    # task intentionally inherits its profile/model default.
+    env.pop("HERMES_KANBAN_REASONING_EFFORT", None)
+    if task.reasoning_effort:
+        # Internal per-invocation bridge. HermesCLI consumes this after loading
+        # profile config, so an explicit task wins while NULL preserves the
+        # profile/model default without mutating config.yaml.
+        env["HERMES_KANBAN_REASONING_EFFORT"] = task.reasoning_effort
     worker_toolsets = _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
     if worker_toolsets:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])

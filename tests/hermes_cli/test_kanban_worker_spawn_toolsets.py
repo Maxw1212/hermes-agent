@@ -171,6 +171,43 @@ def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_p
     assert args.query == "work kanban task t_spawn_tools"
 
 
+def test_default_spawn_reasoning_override_is_task_scoped(monkeypatch, tmp_path):
+    root = tmp_path / ".hermes"
+    (root / "profiles" / "elias").mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    monkeypatch.setattr(kb, "_systemd_worker_config", lambda *_args, **_kwargs: None)
+    captured = {}
+
+    class FakeProc:
+        pid = 4245
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    task = _make_task(kb, assignee="elias")
+    task.model_override = "gpt-5.6-sol"
+    task.reasoning_effort = "ultra"
+    kb._default_spawn(task, str(workspace))
+    assert captured["env"]["HERMES_KANBAN_REASONING_EFFORT"] == "ultra"
+
+    # A dispatcher process that itself inherited an override must not leak it
+    # into a task with NULL/inherited reasoning.
+    monkeypatch.setenv("HERMES_KANBAN_REASONING_EFFORT", "ultra")
+    inherited = _make_task(kb, assignee="elias")
+    kb._default_spawn(inherited, str(workspace))
+    assert "HERMES_KANBAN_REASONING_EFFORT" not in captured["env"]
+
+
 def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "elias"

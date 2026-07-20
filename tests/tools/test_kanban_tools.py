@@ -1061,12 +1061,22 @@ def test_comment_schema_omits_author_override():
     assert "author" not in props
 
 
+def test_create_schema_has_closed_reasoning_effort_enum():
+    from tools.kanban_tools import KANBAN_CREATE_SCHEMA
+
+    prop = KANBAN_CREATE_SCHEMA["parameters"]["properties"]["reasoning_effort"]
+    assert prop["enum"] == [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
+    ]
+
+
 def test_create_happy_path(worker_env):
     from tools import kanban_tools as kt
     out = kt._handle_create({
         "title": "child task",
         "assignee": "peer",
         "parents": [worker_env],
+        "reasoning_effort": "max",
     })
     d = json.loads(out)
     assert d["ok"] is True
@@ -1078,6 +1088,7 @@ def test_create_happy_path(worker_env):
         child = kb.get_task(conn, d["task_id"])
         assert child.title == "child task"
         assert child.assignee == "peer"
+        assert child.reasoning_effort == "max"
     finally:
         conn.close()
 

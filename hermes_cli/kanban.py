@@ -54,7 +54,11 @@ def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
+    reasoning = t.reasoning_effort or "inherited"
+    return (
+        f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  "
+        f"[reasoning={reasoning}] {t.title}"
+    )
 
 
 def _task_to_dict(t: kb.Task, conn: Any = None) -> dict[str, Any]:
@@ -85,6 +89,8 @@ def _task_to_dict(t: kb.Task, conn: Any = None) -> dict[str, Any]:
         "completed_at": t.completed_at,
         "result": t.result,
         "skills": list(t.skills) if t.skills else [],
+        "reasoning_effort": t.reasoning_effort,
+        "reasoning_source": "task" if t.reasoning_effort else "profile/default",
         "max_retries": t.max_retries,
         "session_id": t.session_id,
         "workflow_template_id": t.workflow_template_id,
@@ -353,6 +359,15 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "(repeatable). The kanban lifecycle is already "
                                "injected automatically. Example: "
                                "--skill translation --skill github-code-review")
+    p_create.add_argument(
+        "--reasoning-effort",
+        choices=sorted(kb.VALID_REASONING_EFFORTS),
+        default=None,
+        help=(
+            "Per-task worker reasoning override. Omit to inherit the "
+            "assignee profile/model default."
+        ),
+    )
     p_create.add_argument("--max-retries", type=int, default=None,
                           metavar="N",
                           help="Per-task override for the consecutive-failure "
@@ -600,12 +615,12 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
 
     p_edit = sub.add_parser(
         "edit",
-        help="Edit recovery fields on an already-completed task",
+        help="Edit task configuration or recovery fields",
     )
     p_edit.add_argument("task_id")
     p_edit.add_argument(
         "--result",
-        required=True,
+        default=None,
         help="Backfilled task result text for a done task",
     )
     p_edit.add_argument(
@@ -617,6 +632,12 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         "--metadata",
         default=None,
         help="JSON dict of structured facts to store on the latest completed run.",
+    )
+    p_edit.add_argument(
+        "--reasoning-effort",
+        choices=sorted(kb.VALID_REASONING_EFFORTS) + ["inherit"],
+        default=None,
+        help="Set a queued task override, or 'inherit' to clear it.",
     )
 
     p_block = sub.add_parser("block", help="Mark one or more tasks blocked")
@@ -1416,6 +1437,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime,
             skills=getattr(args, "skills", None) or None,
+            reasoning_effort=getattr(args, "reasoning_effort", None),
             max_retries=max_retries,
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
@@ -1604,6 +1626,14 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  skills:    {', '.join(task.skills)}")
     if task.model_override:
         print(f"  model:     {task.model_override}")
+    print(
+        "  reasoning: "
+        + (
+            f"{task.reasoning_effort} (task)"
+            if task.reasoning_effort
+            else "inherited (profile/default)"
+        )
+    )
     if task.resources:
         print("  resources: " + ", ".join(f"{r['mode']}:{r['resource']}" for r in task.resources))
     if task.resource_wait_reason:
@@ -2162,6 +2192,14 @@ def _cmd_complete(args: argparse.Namespace) -> int:
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
+    reasoning_arg = getattr(args, "reasoning_effort", None)
+    result_arg = getattr(args, "result", None)
+    if reasoning_arg is None and result_arg is None:
+        print(
+            "kanban edit: provide --reasoning-effort or --result",
+            file=sys.stderr,
+        )
+        return 2
     raw_meta = getattr(args, "metadata", None)
     metadata = None
     if raw_meta:
@@ -2173,15 +2211,23 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
     with kb.connect_closing() as conn:
-        if not kb.edit_completed_task_result(
+        if reasoning_arg is not None:
+            requested = None if reasoning_arg == "inherit" else reasoning_arg
+            if not kb.update_task_reasoning_effort(conn, args.task_id, requested):
+                print(
+                    f"cannot edit {args.task_id} reasoning (unknown, running, or terminal task)",
+                    file=sys.stderr,
+                )
+                return 1
+        if result_arg is not None and not kb.edit_completed_task_result(
             conn,
             args.task_id,
-            result=args.result,
+            result=result_arg,
             summary=getattr(args, "summary", None),
             metadata=metadata,
         ):
             print(
-                f"cannot edit {args.task_id} (unknown id or task is not done)",
+                f"cannot edit {args.task_id} result (unknown id or task is not done)",
                 file=sys.stderr,
             )
             return 1

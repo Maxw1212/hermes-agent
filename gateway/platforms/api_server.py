@@ -1534,6 +1534,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ("GET", "/api/kanban/runs", self._handle_kanban_runs),
             ("POST", "/api/kanban/tasks", self._handle_kanban_create_task),
             ("GET", "/api/kanban/tasks/{task_id}", self._handle_kanban_get_task),
+            ("PATCH", "/api/kanban/tasks/{task_id}", self._handle_kanban_edit_task),
             ("GET", "/api/kanban/tasks/{task_id}/log", self._handle_kanban_task_log),
             ("POST", "/api/kanban/tasks/{task_id}/comments", self._handle_kanban_add_comment),
             ("GET", "/api/kanban/home-channels", self._handle_kanban_home_channels),
@@ -4092,6 +4093,8 @@ class APIServerAdapter(BasePlatformAdapter):
             "tenant": task.tenant,
             "completionContract": task.completion_contract,
             "completionOutcome": task.completion_outcome,
+            "reasoningEffort": task.reasoning_effort,
+            "reasoningSource": "task" if task.reasoning_effort else "profile/default",
             "board": board,
             "reviewOwnership": review,
         }
@@ -4202,6 +4205,10 @@ class APIServerAdapter(BasePlatformAdapter):
                     str(body["completionContract"])
                     if body.get("completionContract") is not None else None
                 ),
+                reasoning_effort=(
+                    str(body["reasoningEffort"])
+                    if body.get("reasoningEffort") is not None else None
+                ),
                 board=board,
             )
             task = kanban_db.get_task(conn, task_id)
@@ -4213,6 +4220,40 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response(
             {"ok": True, "task": projected_task}, status=201
         )
+
+    async def _handle_kanban_edit_task(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return self._kanban_error("Invalid JSON")
+        if not isinstance(body, dict) or "reasoningEffort" not in body:
+            return self._kanban_error("request body must include reasoningEffort")
+        board, board_err = self._kanban_board_name(request, body)
+        if board_err:
+            return board_err
+        from hermes_cli import kanban_db
+
+        value = body.get("reasoningEffort")
+        if value == "inherit":
+            value = None
+        conn = self._kanban_open(board)
+        try:
+            if not kanban_db.update_task_reasoning_effort(
+                conn, request.match_info["task_id"], value
+            ):
+                return self._kanban_error(
+                    "Kanban task not found or reasoning is immutable after dispatch", 409
+                )
+            task = kanban_db.get_task(conn, request.match_info["task_id"])
+            projected_task = self._kanban_task_projection(task, board, conn=conn)
+        except (TypeError, ValueError) as exc:
+            return self._kanban_error(str(exc))
+        finally:
+            conn.close()
+        return web.json_response({"ok": True, "task": projected_task})
 
     async def _handle_kanban_get_task(self, request: "web.Request") -> "web.Response":
         auth_err = self._check_auth(request)

@@ -22,12 +22,14 @@ def _reasoning_config_for_model(model: str, reasoning_config: dict | None) -> di
     """Return the model's wire-compatible reasoning config."""
     if not isinstance(reasoning_config, dict):
         return reasoning_config
-    if (
-        "gpt-5.6" in (model or "").lower()
-        and str(reasoning_config.get("effort") or "").strip().lower() == "ultra"
-    ):
+    from hermes_constants import gpt56_reasoning_effort_metadata
+
+    metadata = gpt56_reasoning_effort_metadata(
+        model, str(reasoning_config.get("effort") or "")
+    )
+    if metadata["remapped"]:
         normalized = dict(reasoning_config)
-        normalized["effort"] = "max"
+        normalized["effort"] = metadata["effective"]
         return normalized
     return reasoning_config
 

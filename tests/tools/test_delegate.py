@@ -2346,12 +2346,13 @@ class TestDelegationReasoningEffort(unittest.TestCase):
             "task_index": 0, "status": "completed", "summary": "done",
             "api_calls": 1, "duration_seconds": 0.1,
         }
+        tasks = [
+            {"goal": "first", "reasoning_effort": "low"},
+            {"goal": "second", "reasoning_effort": "max"},
+            {"goal": "third"},
+        ]
         result = json.loads(delegate_task(
-            tasks=[
-                {"goal": "first", "reasoning_effort": "low"},
-                {"goal": "second", "reasoning_effort": "max"},
-                {"goal": "third"},
-            ],
+            tasks=tasks,
             reasoning_effort="ultra",
             parent_agent=_make_mock_parent(),
         ))
@@ -2360,6 +2361,12 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         self.assertEqual(
             [call.kwargs["reasoning_effort"] for call in mock_build.call_args_list],
             ["low", "max", "ultra"],
+        )
+        # Batch routing preserves requested labels. Provider transports decide
+        # each child's effective wire value without rewriting sibling requests.
+        self.assertEqual(
+            [task.get("reasoning_effort") for task in tasks],
+            ["low", "max", None],
         )
 
     @patch("tools.delegate_tool._build_child_agent")

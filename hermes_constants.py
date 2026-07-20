@@ -796,6 +796,34 @@ VALID_REASONING_EFFORTS = (
 )
 
 
+def gpt56_reasoning_effort_metadata(model: str, effort: str) -> dict[str, object]:
+    """Describe the requested and provider-wire effort for GPT-5.6.
+
+    ``ultra`` remains a valid Hermes product/task label, but OpenAI's GPT-5.6
+    transports expose ``max`` as their strongest wire value.  Keep this
+    normalization in one side-effect-free helper so request builders and
+    operator projections cannot drift into claiming a distinct upstream
+    ``ultra`` mode.
+    """
+    requested = str(effort or "").strip().lower()
+    normalized_model = str(model or "").strip().lower()
+    effective = requested
+    detail = None
+    if "gpt-5.6" in normalized_model and requested == "ultra":
+        effective = "max"
+        display_model = str(model or "gpt-5.6").strip() or "gpt-5.6"
+        detail = (
+            f"Requested ultra; Hermes sends max on the provider wire for "
+            f"{display_model}, whose strongest accepted wire value is max."
+        )
+    return {
+        "requested": requested,
+        "effective": effective,
+        "remapped": effective != requested,
+        "detail": detail,
+    }
+
+
 def parse_reasoning_effort(effort) -> dict | None:
     """Parse a reasoning effort level into a config dict.
 

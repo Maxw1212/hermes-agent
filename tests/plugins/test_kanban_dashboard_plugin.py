@@ -128,6 +128,29 @@ def test_task_reasoning_effort_create_edit_list_and_validation(client):
     task = created.json()["task"]
     assert task["reasoning_effort"] == "ultra"
     assert task["reasoning_source"] == "task"
+    assert task["reasoning_requested"] == "ultra"
+    assert task["reasoning_effective"] is None
+    assert "resolved by the provider transport" in task["reasoning_effective_detail"]
+
+    # Once the task has an explicit model, the operator surface can truthfully
+    # distinguish the requested product label from the supported provider wire
+    # value instead of implying that Codex exposes a distinct ultra wire mode.
+    conn = kb.connect()
+    try:
+        conn.execute(
+            "UPDATE tasks SET model_override='gpt-5.6-sol' WHERE id=?",
+            (task["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    explicit = client.get(f"/api/plugins/kanban/tasks/{task['id']}")
+    assert explicit.status_code == 200, explicit.text
+    explicit_task = explicit.json()["task"]
+    assert explicit_task["reasoning_requested"] == "ultra"
+    assert explicit_task["reasoning_effective"] == "max"
+    assert "gpt-5.6-sol" in explicit_task["reasoning_effective_detail"]
+    assert "provider wire" in explicit_task["reasoning_effective_detail"]
 
     edited = client.patch(
         f"/api/plugins/kanban/tasks/{task['id']}",

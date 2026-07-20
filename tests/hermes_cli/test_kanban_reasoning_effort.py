@@ -95,3 +95,34 @@ def test_reasoning_effort_edit_refuses_running_and_terminal_tasks(tmp_path):
         assert kb.get_task(conn, task_id).reasoning_effort == "low"
     finally:
         conn.close()
+
+
+def test_kanban_cli_labels_ultra_as_requested_and_wire_max_when_known(tmp_path):
+    from hermes_cli.kanban import _fmt_task_line, _task_to_dict
+
+    conn = _db(tmp_path)
+    try:
+        task_id = kb.create_task(
+            conn,
+            title="wire-compatible task",
+            assignee="worker",
+            reasoning_effort="ultra",
+        )
+        conn.execute(
+            "UPDATE tasks SET model_override='gpt-5.6-sol' WHERE id=?",
+            (task_id,),
+        )
+        conn.commit()
+        task = kb.get_task(conn, task_id)
+        assert task is not None
+
+        assert "[reasoning=ultra requested; wire=max]" in _fmt_task_line(task)
+        payload = _task_to_dict(task, conn)
+        assert payload["reasoning_effort"] == "ultra"
+        assert payload["reasoning_requested"] == "ultra"
+        assert payload["reasoning_effective"] == "max"
+        assert "strongest accepted wire value is max" in payload[
+            "reasoning_effective_detail"
+        ]
+    finally:
+        conn.close()

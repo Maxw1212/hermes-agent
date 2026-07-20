@@ -163,11 +163,16 @@ class ResponsesApiTransport(ProviderTransport):
             elif reasoning_config.get("effort"):
                 reasoning_effort = reasoning_config["effort"]
 
+        from hermes_constants import gpt56_reasoning_effort_metadata
+
+        # ``ultra`` is a valid Hermes product/task request, but GPT-5.6's
+        # Responses endpoint (including gpt-5.6-sol) accepts ``max`` as its
+        # strongest wire value. Keep the caller-owned reasoning_config intact;
+        # only normalize the local request value.
+        reasoning_effort = str(
+            gpt56_reasoning_effort_metadata(model, reasoning_effort)["effective"]
+        )
         _effort_clamp = {"minimal": "low"}
-        model_lower = (model or "").lower()
-        if "gpt-5.6" in model_lower and "gpt-5.6-sol" not in model_lower:
-            # Ultra is the Codex product tier; the Responses API wire value is max.
-            _effort_clamp["ultra"] = "max"
         if params.get("is_xai_responses", False):
             # xAI Responses tops out at high; keep generic stronger values usable.
             _effort_clamp.update({"xhigh": "high", "max": "high", "ultra": "high"})

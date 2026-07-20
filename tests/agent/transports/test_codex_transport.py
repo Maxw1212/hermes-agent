@@ -75,15 +75,52 @@ class TestCodexBuildKwargs:
         )
         assert kw.get("reasoning", {}).get("effort") == "high"
 
-    @pytest.mark.parametrize("effort", ["max", "ultra"])
-    def test_gpt56_sol_forwards_extended_reasoning_efforts_unchanged(self, transport, effort):
+    @pytest.mark.parametrize(
+        ("requested", "wire"),
+        [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "max"),
+            ("ultra", "max"),
+        ],
+    )
+    def test_gpt56_sol_uses_supported_wire_effort(self, transport, requested, wire):
+        reasoning_config = {"enabled": True, "effort": requested}
         kw = transport.build_kwargs(
             model="gpt-5.6-sol",
             messages=[{"role": "user", "content": "Hi"}],
             tools=[],
-            reasoning_config={"enabled": True, "effort": effort},
+            reasoning_config=reasoning_config,
         )
-        assert kw.get("reasoning", {}).get("effort") == effort
+        assert kw.get("reasoning", {}).get("effort") == wire
+        # The user-facing request remains truthful even when the provider wire
+        # vocabulary has a lower ceiling.
+        assert reasoning_config == {"enabled": True, "effort": requested}
+
+    def test_gpt56_sol_mixed_child_efforts_are_mapped_independently(self, transport):
+        requested_configs = [
+            {"enabled": True, "effort": "low"},
+            {"enabled": True, "effort": "ultra"},
+            {"enabled": True, "effort": "max"},
+        ]
+
+        wire_efforts = [
+            transport.build_kwargs(
+                model="gpt-5.6-sol",
+                messages=[{"role": "user", "content": f"child {index}"}],
+                tools=[],
+                reasoning_config=config,
+            )["reasoning"]["effort"]
+            for index, config in enumerate(requested_configs)
+        ]
+
+        assert wire_efforts == ["low", "max", "max"]
+        assert [config["effort"] for config in requested_configs] == [
+            "low", "ultra", "max"
+        ]
 
     def test_generic_gpt56_keeps_existing_ultra_wire_mapping(self, transport):
         kw = transport.build_kwargs(

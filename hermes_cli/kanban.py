@@ -50,11 +50,44 @@ def _fmt_ts(ts: Optional[int]) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
+def _task_reasoning_metadata(t: kb.Task) -> dict[str, Any]:
+    """Project requested-vs-effective effort without guessing profile state."""
+    requested = t.reasoning_effort
+    effective = None
+    detail = (
+        "Inherited reasoning; requested and effective wire effort are resolved "
+        "from the assignee profile and provider transport at request time."
+    )
+    if requested:
+        detail = (
+            f"Requested {requested}; effective wire effort is resolved by the "
+            "provider transport at request time."
+        )
+        if t.model_override:
+            from hermes_constants import gpt56_reasoning_effort_metadata
+
+            wire = gpt56_reasoning_effort_metadata(t.model_override, requested)
+            if wire["remapped"]:
+                effective = wire["effective"]
+                detail = wire["detail"]
+    return {
+        "requested": requested,
+        "effective": effective,
+        "detail": detail,
+    }
+
+
 def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    reasoning = t.reasoning_effort or "inherited"
+    reasoning_meta = _task_reasoning_metadata(t)
+    if reasoning_meta["requested"]:
+        reasoning = f"{reasoning_meta['requested']} requested"
+        if reasoning_meta["effective"]:
+            reasoning += f"; wire={reasoning_meta['effective']}"
+    else:
+        reasoning = "inherited"
     return (
         f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  "
         f"[reasoning={reasoning}] {t.title}"
@@ -71,6 +104,7 @@ def _task_to_dict(t: kb.Task, conn: Any = None) -> dict[str, Any]:
     if conn is not None:
         t.resources = kb.list_task_resources(conn, t.id)
         t.resource_wait_reason = kb.resource_wait_reason(conn, t.id)
+    reasoning_meta = _task_reasoning_metadata(t)
     return {
         "id": t.id,
         "title": t.title,
@@ -91,6 +125,9 @@ def _task_to_dict(t: kb.Task, conn: Any = None) -> dict[str, Any]:
         "skills": list(t.skills) if t.skills else [],
         "reasoning_effort": t.reasoning_effort,
         "reasoning_source": "task" if t.reasoning_effort else "profile/default",
+        "reasoning_requested": reasoning_meta["requested"],
+        "reasoning_effective": reasoning_meta["effective"],
+        "reasoning_effective_detail": reasoning_meta["detail"],
         "max_retries": t.max_retries,
         "session_id": t.session_id,
         "workflow_template_id": t.workflow_template_id,
@@ -1626,14 +1663,16 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  skills:    {', '.join(task.skills)}")
     if task.model_override:
         print(f"  model:     {task.model_override}")
-    print(
-        "  reasoning: "
-        + (
-            f"{task.reasoning_effort} (task)"
-            if task.reasoning_effort
-            else "inherited (profile/default)"
-        )
-    )
+    reasoning_meta = _task_reasoning_metadata(task)
+    if reasoning_meta["requested"]:
+        reasoning_label = f"{reasoning_meta['requested']} requested (task)"
+        if reasoning_meta["effective"]:
+            reasoning_label += f"; provider wire={reasoning_meta['effective']}"
+    else:
+        reasoning_label = "inherited (profile/default)"
+    print(f"  reasoning: {reasoning_label}")
+    if reasoning_meta["detail"]:
+        print(f"  reasoning-detail: {reasoning_meta['detail']}")
     if task.resources:
         print("  resources: " + ", ".join(f"{r['mode']}:{r['resource']}" for r in task.resources))
     if task.resource_wait_reason:

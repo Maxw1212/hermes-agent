@@ -197,6 +197,31 @@ def _task_dict(
             review_conn.close()
     d["control_state"] = control_state
     d["reasoning_source"] = "task" if task.reasoning_effort else "profile/default"
+    d["reasoning_requested"] = task.reasoning_effort
+    d["reasoning_effective"] = None
+    if task.reasoning_effort:
+        d["reasoning_effective_detail"] = (
+            f"Requested {task.reasoning_effort}; effective wire effort is resolved "
+            "by the provider transport at request time."
+        )
+        # The task row does not generally know the assignee profile's eventual
+        # provider/model. An explicit GPT-5.6 override is enough to project this
+        # one closed compatibility rule truthfully because every Hermes GPT-5.6
+        # transport maps the product-level ultra request to provider wire max.
+        if task.model_override:
+            from hermes_constants import gpt56_reasoning_effort_metadata
+
+            effort_metadata = gpt56_reasoning_effort_metadata(
+                task.model_override, task.reasoning_effort
+            )
+            if effort_metadata["remapped"]:
+                d["reasoning_effective"] = effort_metadata["effective"]
+                d["reasoning_effective_detail"] = effort_metadata["detail"]
+    else:
+        d["reasoning_effective_detail"] = (
+            "Inherited reasoning; requested and effective wire effort are resolved "
+            "from the assignee profile and provider transport at request time."
+        )
     # Keep body short on list endpoints; full body comes from /tasks/:id.
     return d
 
